@@ -1,0 +1,744 @@
+---
+title: 'OHI GoC: Explore GMAE (Human settlements and resilient cities)'
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+  chunk_output_type: console
+editor_options:
+  chunk_output_type: console
+---
+
+# Explore GMAE: Human settlements and resilient cities
+
+## What this topic is (in plain language)
+
+Each yearly package answers, for every Mexican state:
+
+1. Did the state government run human settlements and resilient cities programs or actions that year?  
+2. How many?  
+3. What were those programs called, what were they for, what theme (rubro) did they fall under, and how were they funded?  
+4. Which municipalities did they cover?
+
+There are **three tables** in each package:
+
+| Table stem | English name | What one row is |
+|---|---|---|
+| `asenhuma` | State summary | One state, one year: yes/no + program count |
+| `proasehu` | Program list | One human settlements program or action reported by a state |
+| `munasehu` | Program municipalities | One municipality linked to one program |
+
+Codes like `1 / 2 / 9` are catalog answers (**yes / no / does not know**).
+
+Raw data path on Mazu:
+
+`/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data`
+
+*Outline of the script:*
+
+1. Find the yearly packages.  
+2. Read the dictionary and catalogs, and put them in English.  
+3. Look at the GoC state summary (yes/no + counts).  
+4. Look at the GoC program list (names, themes, funding).  
+5. Make a few simple plots.  
+6. Make a quick 0 to 1 resilience peek, then write notes for a later rescale decision.
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+library(plotly)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r paths}
+# mazu path for the manually downloaded unzipped packages
+raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
+
+```
+
+```{r goc-constants}
+goc_state_codes <- c("02", "03", "26", "25", "18", "14")
+
+goc_state_names <- c(
+  "02" = "Baja California",
+  "03" = "Baja California Sur",
+  "26" = "Sonora",
+  "25" = "Sinaloa",
+  "18" = "Nayarit",
+  "14" = "Jalisco"
+)
+```
+
+```{r helpers}
+# try utf-8 first, then latin1, because some packages still use latin1
+read_csv_flexible <- function(path, ...) {
+  out <- tryCatch(
+    read_csv(path, show_col_types = FALSE, progress = FALSE, ...),
+    error = function(e) NULL
+  )
+  if (!is.null(out)) return(out)
+  read_csv(
+    path,
+    locale = locale(encoding = "Latin1"),
+    show_col_types = FALSE,
+    progress = FALSE,
+    ...
+  )
+}
+
+# pad state codes to two digits so "2" and "02" match
+pad2 <- function(x) str_pad(as.character(x), 2, pad = "0")
+
+# turn common inegi missing codes into na before converting to numeric
+as_num_clean <- function(x) {
+  x <- as.character(x)
+  x <- na_if(x, "")
+  x <- na_if(x, "NA")
+  x <- na_if(x, "ND")
+  x <- na_if(x, "NSS")
+  x <- na_if(x, "NULL")
+  suppressWarnings(as.numeric(x))
+}
+```
+
+## 1. Find the yearly human settlements packages
+
+```{r find-packages}
+# list every unzipped folder under the raw directory
+folder_paths <- list.dirs(raw_dir, full.names = TRUE, recursive = FALSE)
+
+# keep only human settlements packages, parse census name + edition + reference year
+settlements_packages <- tibble(path = folder_paths, folder = basename(folder_paths)) %>%
+  mutate(
+    # drop macos duplicate suffixes like " (1)"
+    folder_clean = str_replace(folder, " \\([0-9]+\\)$", ""),
+    folder_clean = str_replace(folder_clean, "^conjunto_de_datos_", ""),
+    census = str_extract(folder_clean, "(cnge|cngspspe)"),
+    edition = as.integer(str_match(folder_clean, "(cnge|cngspspe)([0-9]{4})_csv$")[, 3]),
+    # edition year is usually one year after the reference year in the tables
+    year = edition - 1L,
+    topic_slug = str_replace(folder_clean, "_(cnge|cngspspe)[0-9]{4}_csv$", ""),
+    is_duplicate_name = str_detect(folder, " \\([0-9]+\\)$"),
+    data_dir = file.path(path, "conjunto_de_datos"),
+    dict_dir = file.path(path, "diccionario_de_datos"),
+    catalog_dir = file.path(path, "catalogos")
+  ) %>%
+  filter(!is.na(edition), str_detect(topic_slug, "^asentamientos_humanos$")) %>%
+  # if both a clean folder and a " (1)" copy exist, keep the clean one
+  group_by(edition) %>%
+  arrange(is_duplicate_name, folder, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(edition)
+
+stopifnot(nrow(settlements_packages) > 0)
+
+# table of which census years i have for human settlements
+settlements_census_years_table <- settlements_packages %>%
+  select(folder, topic_slug, census, edition, year)
+
+settlements_census_years_table
+
+# hm... the census for 2020 was the CNGSPSPE = Censo Nacional de Gobierno, Seguridad Pública y Sistema Penitenciario Estatales
+# but all subsequent years had CNGE = Censo Nacional de Gobiernos Estatales, which is a third of the CNGSPSPE, the environment part
+```
+
+Notes from that table:
+
+- 2020 still uses the older census name `cngspspe`.  
+- From 2021 onward the packages are labeled `cnge`.  
+- `year` is the reference year inside the tables (edition minus 1).
+
+## 2. What do the columns mean? (dictionary + catalogs)
+
+I use the **latest edition** dictionary and catalogs, then put the Spanish labels into short English names so the rest of the script is readable.
+
+```{r latest-package}
+# use the newest package as the source of truth for dictionaries and catalogs
+latest_settlements_package <- settlements_packages %>%
+  slice_max(edition, n = 1, with_ties = FALSE)
+
+latest_settlements_package
+```
+
+```{r read-dictionaries}
+# read every dictionary csv in the latest package
+latest_dict_files <- list.files(
+  latest_settlements_package$dict_dir,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+settlements_dictionary_table <- map_dfr(latest_dict_files, function(f) {
+  read_csv_flexible(f) %>%
+    rename_with(~ tolower(str_replace(.x, "^\ufeff", ""))) %>%
+    mutate(
+      dictionary_file = basename(f),
+      table_stem = str_match(
+        basename(f),
+        "^diccionario_de_datos_(.*)_(cnge|cngspspe)[0-9]{4}\\.csv$"
+      )[, 2]
+    )
+}) %>%
+  select(table_stem, any_of(c("columna", "descripcion", "codigo_valido")))
+
+# official spanish dictionary: what each column is supposed to mean
+settlements_dictionary_table
+```
+
+```{r english-column-guide}
+# my own short english guide, so i do not have to keep re-reading the spanish dictionary
+settlements_column_guide <- tribble(
+  ~table_stem, ~column, ~english_name, ~how_to_read_it,
+  "asenhuma", "entidad_a / cve_ent", "state code", "inegi state id (02 = baja california, etc.)",
+  "asenhuma", "pro_acc_as", "ran human settlements programs?", "1 = yes, 2 = no, 9 = does not know, 0 = not applicable",
+  "asenhuma", "pro_num_as", "number of human settlements programs", "count of programs or actions reported that year; blank when the answer was no",
+  "proasehu", "id_prog", "program id", "links the program list to the municipality table",
+  "proasehu", "nom_pro", "program name", "name of the program or action",
+  "proasehu", "obj_pro", "program objective", "what the program was meant to do (newer editions)",
+  "proasehu", "rubasehu", "program theme", "theme code (see the theme guide above); the code list changed before edition 2024",
+  "proasehu", "rubro", "older theme code", "same idea as the theme column, but this is the column name in 2020 to 2022 packages",
+  "proasehu", "esp_rubro", "other theme text", "free text when theme = other",
+  "proasehu", "pro_i_m / pro_i_a", "start month / year", "when the program started",
+  "proasehu", "pro_f_m / pro_f_a", "end month / year", "when the program ended",
+  "proasehu", "mnto_fde", "state env agency funding", "pesos from the state environmental agency (newer editions)",
+  "proasehu", "mnto_fod", "other state agency funding", "pesos from other state agencies (newer editions)",
+  "proasehu", "mnto_fto", "total state funding", "total state government funding (newer editions)",
+  "proasehu", "mnto_re", "resources applied (early editions)", "total resources applied, in thousands of pesos (2020 to 2021 packages)",
+  "proasehu", "otro_fin", "other funders?", "1 = yes, 2 = no, 0 = not applicable",
+  "proasehu", "fin_gbm / mnto_gbm", "municipal funding", "whether municipalities helped, and how much",
+  "proasehu", "fin_gbe / mnto_gbe", "foreign government funding", "whether a foreign government helped, and how much",
+  "proasehu", "fin_ong / mnto_ong", "ngo funding", "whether an ngo helped, and how much",
+  "proasehu", "fin_ipr / mnto_ipr", "private funding", "whether private sector helped, and how much",
+  "proasehu", "fin_oti / mnto_oti", "other funding", "whether another funder helped, and how much",
+  "proasehu", "mpios", "municipal coverage", "1 = all municipalities, 2 = some, 0 = not applicable",
+  "munasehu", "id_prog", "program id", "the program this municipality belongs to",
+  "munasehu", "ag_nom_mpi", "municipality name", "municipality linked to a program",
+  "munasehu", "ag_cve_mpi / cve_mun", "municipality code", "inegi municipality id"
+)
+
+settlements_column_guide
+```
+
+```{r catalog-labels}
+# english labels for the main coded fields i will reuse below
+yes_no_labels <- c(
+  "0" = "not applicable",
+  "1" = "yes",
+  "2" = "no",
+  "9" = "does not know"
+)
+
+theme_labels <- c(
+  "1" = "natural heritage",
+  "2" = "urban parks / forests",
+  "3" = "urban ecosystems / biodiversity",
+  "4" = "natural goods efficiency",
+  "5" = "inclusive public spaces",
+  "6" = "resilience infrastructure",
+  "7" = "legal framework",
+  "8" = "other theme"
+)
+
+muni_cover_labels <- c(
+  "0" = "not applicable / no answer",
+  "1" = "all municipalities in the state",
+  "2" = "some municipalities in the state"
+)
+
+# edition when the current theme catalog starts; before this edition the code lists were different (fewer, coarser themes), so those rows are left as 'older coding'
+theme_scheme_first_edition <- 2024L
+
+# tidy english theme guide based on the rubasehu catalog
+settlements_theme_guide <- tibble(
+  rubasehu = names(theme_labels),
+  english_theme = unname(theme_labels)
+)
+
+settlements_theme_guide
+```
+
+```{r read-catalogs}
+# also keep the official catalogs as objects, in case i want to check a code later
+latest_catalog_files <- list.files(
+  latest_settlements_package$catalog_dir,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+settlements_catalogs <- set_names(
+  map(latest_catalog_files, read_csv_flexible),
+  basename(latest_catalog_files)
+)
+
+# peek one by one only if i need to; names() is enough for now
+names(settlements_catalogs)
+
+# example: yes/no codes for "did the state run human settlements programs?"
+settlements_pro_acc_catalog_name <- names(settlements_catalogs)[
+  str_detect(names(settlements_catalogs), "pro_acc_as")
+][[1]]
+
+settlements_pro_acc_catalog <- settlements_catalogs[[settlements_pro_acc_catalog_name]]
+
+settlements_pro_acc_catalog
+```
+
+## 3. State summary for GoC (`asenhuma`)
+
+This is the simplest table: **one row per state per year**.
+
+```{r read-state-summary}
+# find the asenhuma summary csv inside each yearly package
+settlements_summary_files <- settlements_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^asenhuma_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+# stack all years into one raw table
+settlements_state_summary_raw <- settlements_summary_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+# older years use entidad_a; 2025 uses cve_ent
+needed_cols <- c("cve_ent", "entidad_a", "pro_acc_as", "pro_num_as")
+# make sure every column i use exists, because the schema changes across editions
+for (col in needed_cols) {
+  if (!col %in% names(settlements_state_summary_raw)) {
+    settlements_state_summary_raw[[col]] <- NA_character_
+  }
+}
+
+# decode the yes/no and count fields into readable columns
+settlements_state_summary_all <- settlements_state_summary_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    ran_programs_code = as.character(pro_acc_as),
+    ran_programs = recode(ran_programs_code, !!!yes_no_labels, .default = ran_programs_code),
+    n_programs = as_num_clean(pro_num_as),
+    # when the state says no, the count is blank; treat that as 0 programs
+    n_programs_or_zero = if_else(ran_programs_code == "2", 0, n_programs)
+  )
+
+# keep only the six GoC states
+settlements_goc_state_summary <- settlements_state_summary_all %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(year, edition, cve_ent, estado, ran_programs_code, ran_programs, n_programs, n_programs_or_zero) %>%
+  arrange(year, cve_ent)
+
+settlements_goc_state_summary
+```
+
+How to read that table:
+
+- `ran_programs = yes` means the state said it executed human settlements programs that year.  
+- `n_programs` is the reported count, and it is blank when the state said no.  
+- `n_programs_or_zero` fills those blanks with **0** so states can be compared.  
+- This count is the most obvious raw signal if I later want a 0 to 1 resilience score.
+
+```{r plot-goc-counts}
+# line plot: how many human settlements programs each GoC state reported over time
+settlements_goc_counts_plot <- settlements_goc_state_summary %>%
+  filter(!is.na(n_programs_or_zero)) %>%
+  ggplot(aes(x = year, y = n_programs_or_zero, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "reported human settlements programs in GoC states",
+    x = "reference year",
+    y = "number of programs",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(settlements_goc_counts_plot)
+```
+
+```{r plot-goc-yesno}
+# stacked bars: how many GoC states said yes / no / other each year
+settlements_goc_yesno_table <- settlements_goc_state_summary %>%
+  count(year, ran_programs, name = "n_states")
+
+settlements_goc_yesno_table
+
+settlements_goc_yesno_plot <- settlements_goc_yesno_table %>%
+  ggplot(aes(x = year, y = n_states, fill = ran_programs)) +
+  geom_col(position = "stack") +
+  labs(
+    title = "how many GoC states said yes / no each year",
+    x = "reference year",
+    y = "n states",
+    fill = "ran programs?"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "yes" = "#2ca25f",
+      "no" = "#de2d26",
+      "does not know" = "#969696",
+      "not applicable" = "#cccccc"
+    ),
+    breaks = c("yes", "no", "does not know", "not applicable")
+  ) +
+  theme_minimal()
+
+ggplotly(settlements_goc_yesno_plot)
+```
+
+## 4. Program list for GoC (`proasehu`)
+
+This table is where I can see **what kinds of urban and settlement work** states reported (parks, urban ecosystems, resilience infrastructure, and so on).
+
+```{r read-programs}
+# find the proasehu program-list csv inside each yearly package
+settlements_program_files <- settlements_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^proasehu_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+# stack all program rows across years
+settlements_programs_raw <- settlements_program_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+needed_cols <- c(
+  "cve_ent", "entidad_a", "rubasehu", "rubro", "esp_rubro", "nom_pro", "obj_pro",
+  "pro_i_a", "pro_f_a", "mnto_fto", "mnto_re", "mpios", "id_prog"
+)
+# make sure every column i use exists, because the schema changes across editions
+for (col in needed_cols) {
+  if (!col %in% names(settlements_programs_raw)) {
+    settlements_programs_raw[[col]] <- NA_character_
+  }
+}
+
+# decode theme + funding + coverage, then keep GoC only
+# theme codes changed across editions, so i only translate them from the edition where the current catalog starts
+settlements_goc_programs <- settlements_programs_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    theme_code = coalesce(na_if(as.character(rubasehu), ""), na_if(as.character(rubro), "")),
+    theme = if_else(
+      edition >= theme_scheme_first_edition,
+      recode(theme_code, !!!theme_labels, .default = theme_code),
+      "older coding (not mapped)"
+    ),
+    state_funding_total = as_num_clean(mnto_fto),
+    early_funding_applied = as_num_clean(mnto_re),
+    municipal_coverage = recode(
+      as.character(mpios),
+      !!!muni_cover_labels,
+      .default = as.character(mpios)
+    )
+  ) %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(
+    year, edition, id_prog, cve_ent, estado,
+    program_name = nom_pro,
+    objective = obj_pro,
+    theme_code, theme,
+    other_theme_text = esp_rubro,
+    start_year = pro_i_a,
+    end_year = pro_f_a,
+    state_funding_total,
+    early_funding_applied,
+    municipal_coverage
+  ) %>%
+  arrange(year, estado, theme)
+
+settlements_goc_programs
+```
+
+```{r peek-program-names}
+# how many program rows in total, and how many unique names; repeats can mean the same program was reported in several years
+settlements_goc_program_name_counts <- tibble(
+  n_program_rows = nrow(settlements_goc_programs),
+  n_unique_names = n_distinct(settlements_goc_programs$program_name)
+)
+
+settlements_goc_program_name_counts
+
+settlements_goc_unique_program_names <- sort(unique(settlements_goc_programs$program_name))
+
+settlements_goc_unique_program_names
+```
+
+```{r program-counts-by-state-year}
+# how many program rows each GoC state reported each year
+settlements_goc_program_counts <- settlements_goc_programs %>%
+  count(year, estado, name = "n_program_rows")
+
+settlements_goc_program_counts
+```
+
+```{r programs-latest-peek}
+# look at the actual program names in the latest year
+latest_settlements_year <- max(settlements_goc_programs$year, na.rm = TRUE)
+
+settlements_goc_programs_latest <- settlements_goc_programs %>%
+  filter(year == latest_settlements_year) %>%
+  select(estado, program_name, theme, state_funding_total, municipal_coverage)
+
+settlements_goc_programs_latest
+```
+
+```{r plot-themes}
+# theme mix over time across all GoC states (editions before the current catalog show as "older coding")
+settlements_goc_themes_by_year <- settlements_goc_programs %>%
+  count(year, theme, name = "n_program_rows")
+
+settlements_goc_themes_by_year
+
+settlements_goc_themes_plot <- settlements_goc_themes_by_year %>%
+  ggplot(aes(x = year, y = n_program_rows, fill = theme)) +
+  geom_col() +
+  labs(
+    title = "GoC human settlements programs by theme over time",
+    x = "reference year",
+    y = "n program rows",
+    fill = "theme"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+ggplotly(settlements_goc_themes_plot)
+```
+
+```{r plot-themes-by-state-latest}
+# theme mix by state in the latest year only
+settlements_goc_themes_latest <- settlements_goc_programs %>%
+  filter(year == latest_settlements_year) %>%
+  count(estado, theme, name = "n_program_rows")
+
+settlements_goc_themes_latest
+
+settlements_goc_themes_latest_plot <- settlements_goc_themes_latest %>%
+  ggplot(aes(x = reorder(estado, n_program_rows, sum), y = n_program_rows, fill = theme)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = paste("GoC human settlements programs themes in", latest_settlements_year),
+    x = NULL,
+    y = "n program rows",
+    fill = "theme"
+  ) +
+  theme_minimal()
+
+ggplotly(settlements_goc_themes_latest_plot)
+```
+
+## 5. Optional: municipalities linked to programs (`munasehu`)
+
+Useful if I later want to know whether programs reach coastal cities. For a first resilience score, the state summary may be enough.
+
+```{r read-muni}
+# find the munasehu municipality-link csv inside each yearly package
+settlements_muni_files <- settlements_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^munasehu_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+settlements_muni_raw <- settlements_muni_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+needed_cols <- c("cve_ent", "entidad_a", "id_prog", "ag_nom_mpi")
+# make sure every column i use exists, because the schema changes across editions
+for (col in needed_cols) {
+  if (!col %in% names(settlements_muni_raw)) {
+    settlements_muni_raw[[col]] <- NA_character_
+  }
+}
+
+# GoC municipality-program links
+settlements_goc_muni_links <- settlements_muni_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    municipality = ag_nom_mpi
+  ) %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(year, edition, estado, id_prog, municipality)
+
+# counts of municipality links by state and year
+settlements_goc_muni_counts <- settlements_goc_muni_links %>%
+  count(year, estado, name = "n_muni_links")
+
+settlements_goc_muni_counts
+```
+
+```{r muni-latest-peek}
+# top municipalities linked to programs in the latest year
+settlements_goc_muni_latest_top <- settlements_goc_muni_links %>%
+  filter(year == latest_settlements_year) %>%
+  count(estado, municipality, name = "n_links") %>%
+  arrange(estado, desc(n_links)) %>%
+  group_by(estado) %>%
+  slice_head(n = 8) %>%
+  ungroup()
+
+settlements_goc_muni_latest_top
+```
+
+## 6. What information is available here? (short takeaways)
+
+From this topic, I can know for each GoC state and year:
+
+1. Whether the state reported human settlements programs (`ran_programs`).  
+2. How many programs it reported (`n_programs`, and `n_programs_or_zero`).  
+3. The names and objectives of those programs.  
+4. The theme mix (natural heritage, urban parks, resilience infrastructure, and so on), for editions that use the current theme catalog.  
+5. Rough state funding amounts when they filled them in.  
+6. Whether programs covered all or some municipalities, and which ones.
+
+What I **cannot** know from this alone:
+
+- Whether the programs are in coastal cities.  
+- Whether the programs reduced exposure to hazards.  
+- How large the affected population was.  
+
+First look at the local mirror: most GoC states answered no or does not know in most years, and counts are small and patchy (a few states in a few years).
+
+For an ecological program resilience score, the cleanest first option is probably:
+
+**raw capacity = `n_programs_or_zero` (0 when `ran_programs = no`)**, then rescale across GoC.
+
+Useful objects saved in this script:
+
+- `settlements_census_years_table`  
+- `settlements_dictionary_table`  
+- `settlements_column_guide`  
+- `settlements_theme_guide`  
+- `settlements_goc_state_summary`  
+- `settlements_goc_programs`  
+- `settlements_goc_muni_links`
+
+## 7. Quick peek: rescale to a 0 to 1 resilience score
+
+This is only a first look, so I can see whether a simple score seems usable.
+
+I use the same idea as the other OHI GoC scripts: take the raw capacity, set the reference high value to the 90th percentile of observed GoC values, then divide and cap at 1. Higher capacity is closer to 1. Zero stays zero.
+
+raw capacity is `n_programs_or_zero` (0 when the state said no).
+
+```{r peek-rescale}
+# simple p90 rescale across all observed GoC values in this topic
+quantile_p <- 0.90
+
+rescale_to_resilience <- function(x, quantile_p = 0.90) {
+  x_obs <- x[!is.na(x)]
+  if (length(x_obs) == 0) {
+    return(rep(NA_real_, length(x)))
+  }
+  ref_high <- as.numeric(quantile(x_obs, probs = quantile_p, na.rm = TRUE))
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    ref_high <- max(x_obs, na.rm = TRUE)
+  }
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    return(rep(0, length(x)))
+  }
+  pmin(1, x / ref_high)
+}
+
+settlements_goc_resilience_peek <- settlements_goc_state_summary %>%
+  mutate(
+    raw_capacity = n_programs_or_zero,
+    resilience = rescale_to_resilience(raw_capacity, quantile_p = quantile_p)
+  ) %>%
+  select(year, estado, raw_capacity, resilience) %>%
+  arrange(year, estado)
+
+settlements_goc_resilience_peek
+```
+
+```{r plot-resilience-peek}
+# line plot of the quick 0 to 1 peek score
+settlements_goc_resilience_peek_plot <- settlements_goc_resilience_peek %>%
+  filter(!is.na(resilience)) %>%
+  ggplot(aes(x = year, y = resilience, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title = "quick GoC resilience peek (p90 rescale)",
+    x = "reference year",
+    y = "resilience (0 to 1)",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(settlements_goc_resilience_peek_plot)
+```
+
+## 8. Notes for a later rescale decision
+
+- Keep this topic in the ecological program resilience composite? (yes / no / maybe)  
+- Does this simple p90 score look sensible, or do I want a different raw signal?  
+- Any ocean or coastal filter needed?  
+- Any years to drop because the schema is too different?  
+- Confidence in these self reported numbers:
+
+```{r session}
+sessionInfo()
+```

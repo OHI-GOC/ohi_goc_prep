@@ -50,7 +50,7 @@ Raw data path on Mazu:
 3. Look at the GoC state summary (yes/no + counts).  
 4. Look at the GoC program list (names, themes, funding).  
 5. Make a few simple plots.  
-6. Write notes for a later rescale decision.
+6. Make a quick 0 to 1 resilience peek, then write notes for a later rescale decision.
 
 ```{r setup}
 library(tidyverse)
@@ -69,12 +69,6 @@ knitr::opts_chunk$set(
 # mazu path for the manually downloaded unzipped packages
 raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
 
-local_raw_dir <- here::here("environmental_data_sources/GMAE_environmental_state_data/d2026")
-
-if (!dir.exists(raw_dir) && dir.exists(local_raw_dir)) {
-  message("mazu path not found; using local mirror: ", local_raw_dir)
-  raw_dir <- local_raw_dir
-}
 ```
 
 ```{r goc-constants}
@@ -267,16 +261,16 @@ climate_change_theme_guide <- tibble(
 
 climate_change_theme_guide
 
-#   rubclima english_theme                             
-#   <chr>    <chr>                                     
-# 1 1        ghg emissions inventory / calculation     
-# 2 2        ghg mitigation actions                    
-# 3 3        vulnerability maps and strategies         
+#   rubclima english_theme
+#   <chr>    <chr>
+# 1 1        ghg emissions inventory / calculation
+# 2 2        ghg mitigation actions
+# 3 3        vulnerability maps and strategies
 # 4 4        water, energy, food, health under extremes
-# 5 5        climate action plan                       
-# 6 6        climate education programs                
-# 7 7        compliance with state legal framework     
-# 8 8        other theme        
+# 5 5        climate action plan
+# 6 6        climate education programs
+# 7 7        compliance with state legal framework
+# 8 8        other theme
 ```
 
 ```{r read-catalogs}
@@ -351,13 +345,15 @@ climate_state_summary_all <- climate_state_summary_raw %>%
     estado = unname(goc_state_names[cve_ent]),
     ran_programs_code = as.character(pro_acc_ca),
     ran_programs = recode(ran_programs_code, !!!yes_no_labels, .default = ran_programs_code),
-    n_programs = as_num_clean(pro_num_ca)
+    n_programs = as_num_clean(pro_num_ca),
+    # when the state said no, treat capacity as 0 for comparisons
+    n_programs_or_zero = if_else(ran_programs_code == "2", 0, n_programs)
   )
 
-# keep only the six goC states
+# keep only the six GoC states
 climate_change_goc_state_summary <- climate_state_summary_all %>%
   filter(cve_ent %in% goc_state_codes) %>%
-  select(year, edition, cve_ent, estado, ran_programs_code, ran_programs, n_programs) %>%
+  select(year, edition, cve_ent, estado, ran_programs_code, ran_programs, n_programs, n_programs_or_zero) %>%
   arrange(year, cve_ent)
 
 climate_change_goc_state_summary
@@ -373,14 +369,14 @@ How to read that table:
 - This count is the most obvious raw signal if I later want a 0 to 1 resilience score.
 
 ```{r plot-goc-counts}
-# line plot: how many climate programs each goC state reported over time
+# line plot: how many climate programs each GoC state reported over time
 climate_change_goc_counts_plot <- climate_change_goc_state_summary %>%
   filter(!is.na(n_programs)) %>%
   ggplot(aes(x = year, y = n_programs, color = estado, group = estado)) +
   geom_line() +
   geom_point() +
   labs(
-    title = "reported climate programs in goC states",
+    title = "reported climate programs in GoC states",
     x = "reference year",
     y = "number of programs",
     color = "state"
@@ -391,7 +387,7 @@ ggplotly(climate_change_goc_counts_plot)
 ```
 
 ```{r plot-goc-yesno}
-# stacked bars: how many goC states said yes / no / other each year
+# stacked bars: how many GoC states said yes / no / other each year
 climate_change_goc_yesno_table <- climate_change_goc_state_summary %>%
   count(year, ran_programs, name = "n_states")
 
@@ -401,10 +397,19 @@ climate_change_goc_yesno_plot <- climate_change_goc_yesno_table %>%
   ggplot(aes(x = year, y = n_states, fill = ran_programs)) +
   geom_col(position = "stack") +
   labs(
-    title = "how many goC states said yes / no each year",
+    title = "how many GoC states said yes / no each year",
     x = "reference year",
     y = "n states",
     fill = "ran programs?"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "yes" = "#2ca25f",
+      "no" = "#de2d26",
+      "does not know" = "#969696",
+      "not applicable" = "#cccccc"
+    ),
+    breaks = c("yes", "no", "does not know", "not applicable")
   ) +
   theme_minimal()
 
@@ -449,7 +454,7 @@ if (!"entidad_a" %in% names(climate_programs_raw)) {
   climate_programs_raw$entidad_a <- NA_character_
 }
 
-# decode theme + funding + coverage, then keep goC only
+# decode theme + funding + coverage, then keep GoC only
 climate_change_goc_programs <- climate_programs_raw %>%
   mutate(
     cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
@@ -477,16 +482,15 @@ climate_change_goc_programs <- climate_programs_raw %>%
   arrange(year, estado, theme)
 ```
 
-
-```{r read-programs}
-length((climate_change_goc_programs$program_name)) # 49
-length(unique(climate_change_goc_programs$program_name)) # 41... so these are not long term programs I do not think.
+```{r peek-program-names}
+# 49 program rows total, but only 41 unique names, so many look like short-term actions rather than long-running programs
+length(climate_change_goc_programs$program_name)
+length(unique(climate_change_goc_programs$program_name))
 unique(climate_change_goc_programs$program_name)
 ```
 
-
-```{r read-programs}
-# how many program rows each goC state reported each year
+```{r program-counts-by-state-year}
+# how many program rows each GoC state reported each year
 climate_change_goc_program_counts <- climate_change_goc_programs %>%
   count(year, estado, name = "n_program_rows")
 
@@ -505,7 +509,7 @@ climate_change_goc_programs_latest
 ```
 
 ```{r plot-themes}
-# theme mix over time across all goC states
+# theme mix over time across all GoC states
 climate_change_goc_themes_by_year <- climate_change_goc_programs %>%
   count(year, theme, name = "n_program_rows")
 
@@ -515,7 +519,7 @@ climate_change_goc_themes_plot <- climate_change_goc_themes_by_year %>%
   ggplot(aes(x = year, y = n_program_rows, fill = theme)) +
   geom_col() +
   labs(
-    title = "goC climate programs by theme over time",
+    title = "GoC climate programs by theme over time",
     x = "reference year",
     y = "n program rows",
     fill = "theme"
@@ -539,7 +543,7 @@ climate_change_goc_themes_latest_plot <- climate_change_goc_themes_latest %>%
   geom_col() +
   coord_flip() +
   labs(
-    title = paste("goC climate program themes in", latest_climate_year),
+    title = paste("GoC climate program themes in", latest_climate_year),
     x = NULL,
     y = "n program rows",
     fill = "theme"
@@ -586,7 +590,7 @@ if (!"entidad_a" %in% names(climate_muni_raw)) {
   climate_muni_raw$entidad_a <- NA_character_
 }
 
-# goC municipality-program links
+# GoC municipality-program links
 climate_change_goc_muni_links <- climate_muni_raw %>%
   mutate(
     cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
@@ -646,13 +650,70 @@ Useful objects saved in this script:
 - `climate_change_goc_programs`  
 - `climate_change_goc_muni_links`
 
-## 7. Notes for a later rescale decision
+## 7. Quick peek: rescale to a 0 to 1 resilience score
 
-- Keep climate change in the ecological program resilience composite? (yes / no / maybe)  
-- Prefer state program count, theme-weighted count, funding, or something else?  
-- Filter to ocean-relevant themes (for example vulnerability, water/energy/extremes, action plans)?  
+This is only a first look, so I can see whether a simple score seems usable.
+
+I use the same idea as the other OHI GoC scripts: take the raw capacity, set the reference high value to the 90th percentile of observed GoC values, then divide and cap at 1. Higher capacity is closer to 1. Zero stays zero.
+
+raw capacity is `n_programs_or_zero` (0 when the state said no).
+
+```{r peek-rescale}
+# simple p90 rescale across all observed GoC values in this topic
+quantile_p <- 0.90
+
+rescale_to_resilience <- function(x, quantile_p = 0.90) {
+  x_obs <- x[!is.na(x)]
+  if (length(x_obs) == 0) {
+    return(rep(NA_real_, length(x)))
+  }
+  ref_high <- as.numeric(quantile(x_obs, probs = quantile_p, na.rm = TRUE))
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    ref_high <- max(x_obs, na.rm = TRUE)
+  }
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    return(rep(0, length(x)))
+  }
+  pmin(1, x / ref_high)
+}
+
+climate_change_goc_resilience_peek <- climate_change_goc_state_summary %>%
+  mutate(
+    raw_capacity = n_programs_or_zero,
+    resilience = rescale_to_resilience(raw_capacity, quantile_p = quantile_p)
+  ) %>%
+  select(year, estado, raw_capacity, resilience) %>%
+  arrange(year, estado)
+
+climate_change_goc_resilience_peek
+```
+
+```{r plot-resilience-peek}
+# line plot of the quick 0 to 1 peek score
+climate_change_goc_resilience_peek_plot <- climate_change_goc_resilience_peek %>%
+  filter(!is.na(resilience)) %>%
+  ggplot(aes(x = year, y = resilience, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title = "quick GoC resilience peek (p90 rescale)",
+    x = "reference year",
+    y = "resilience (0 to 1)",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(climate_change_goc_resilience_peek_plot)
+```
+
+## 8. Notes for a later rescale decision
+
+- Keep this topic in the ecological program resilience composite? (yes / no / maybe)  
+- Does this simple p90 score look sensible, or do I want a different raw signal?  
+- Any ocean or coastal filter needed?  
 - Any years to drop because the schema is too different?  
-- Confidence in these self reported counts:
+- Confidence in these self reported numbers:
 
 ```{r session}
 sessionInfo()

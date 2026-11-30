@@ -1,0 +1,218 @@
+---
+title: "Download SEMARNAT Gaceta Ecológica PDFs"
+author: "OHI GoC: CCE"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: false
+execute:
+  message: true
+  warning: false
+params:
+  year_start: 2010
+  year_end: 2026
+  download_pdfs: true
+  pause_sec: 0.4
+  overwrite: false
+  out_dir: "/home/shares/ohi/OHI_GOC/_raw_data/SEMARNAT_PEIA_gaceta"
+editor_options: 
+  chunk_output_type: console
+---
+
+# Summary
+
+This script provides a reproducible way to automate the downloads of SEMARNAT Ecological Gazette PDFs and download them for later text extraction.  Specifically, we can look at `consulta pública` / `reunión pública` notices for Gulf of California civic engagement, a component of CCE.
+
+| Task | R approach |
+|------|------------|
+| List gazette issues by year | `rvest` on SINAT year pages |
+| Download PDFs | `httr2` (or base `download.file`) |
+| Inventory table | `tidyverse` (`dplyr`, `purrr`, `readr`, `stringr`) |
+
+## Sources
+
+- Year index: `https://sinat.semarnat.gob.mx:8443/Gaceta/gacetapublicacion/?ai={YEAR}`
+- PDFs: `https://sinat.semarnat.gob.mx:8443/Gacetas/archivos{YEAR}/gaceta_....pdf`
+- Public landing page: <https://www.semarnat.gob.mx/gobmx/transparencia/gaceta.html>
+
+```{r}
+#| label: setup
+# install.packages(c("tidyverse", "rvest", "httr2", "fs"))
+library(tidyverse)
+library(rvest)
+library(httr2)
+library(fs)
+```
+
+# Parameters
+
+```{r}
+#| label: params
+years <- seq(params$year_start, params$year_end)
+download_pdfs <- isTRUE(params$download_pdfs)
+pause_sec <- params$pause_sec
+overwrite <- isTRUE(params$overwrite)
+
+# mazu output directories
+dir_pdfs <- path(params$out_dir)
+dir_create(dir_pdfs)
+
+ua <- "OHI-GOC research bot (gaceta download; reproducible CCE workflow)"
+referer <- "https://www.semarnat.gob.mx/gobmx/transparencia/gaceta.html"
+
+cat(
+  "Years:", min(years), "-", max(years), "\n",
+  "Download PDFs:", download_pdfs, "\n",
+  "Output:", as.character(dir_pdfs), "\n"
+)
+```
+
+# Helpers
+
+```{r}
+#| label: helpers
+fetch_html <- function(url) {
+  request(url) |>
+    req_user_agent(ua) |>
+    req_headers(Referer = referer) |>
+    req_timeout(60) |>
+    req_retry(max_tries = 3) |>
+    req_perform() |>
+    resp_body_html()
+}
+
+scrape_year <- function(year) {
+  index_url <- str_glue(
+    "https://sinat.semarnat.gob.mx:8443/Gaceta/gacetapublicacion/?ai={year}"
+  )
+
+  page <- fetch_html(index_url)
+  rows <- html_elements(page, "table#tabla2 tr")
+  rows <- rows[-1]  # drop header
+
+  map_dfr(rows, function(tr) {
+    cells <- html_elements(tr, "td")
+    if (length(cells) < 3) {
+      return(NULL)
+    }
+
+    link <- html_element(cells[[1]], "a")
+    tibble(
+      year = as.integer(year),
+      issue = str_trim(html_text2(link)),
+      period = str_squish(html_text2(cells[[2]])),
+      publication_date = str_trim(html_text2(cells[[3]])),
+      url = html_attr(link, "href"),
+      source_index = index_url
+    )
+  }) |>
+    filter(!is.na(url), str_detect(url, regex("\\.pdf$", ignore_case = TRUE))) |>
+    mutate(
+      file_name = path_file(url),
+      dest_path = path(dir_pdfs, file_name)
+    )
+}
+
+download_one <- function(url, dest_path, overwrite = FALSE) {
+  if (!overwrite && file_exists(dest_path) && file_size(dest_path) > 1000) {
+    return(tibble(
+      status = "skipped_exists",
+      bytes = as.numeric(file_size(dest_path))
+    ))
+  }
+
+  resp <- request(url) |>
+    req_user_agent(ua) |>
+    req_headers(Referer = referer) |>
+    req_timeout(120) |>
+    req_retry(max_tries = 3) |>
+    req_error(is_error = function(resp) FALSE) |>
+    req_perform(path = dest_path)
+
+  ok <- resp_status(resp) == 200 &&
+    file_exists(dest_path) &&
+    file_size(dest_path) > 1000
+
+  tibble(
+    status = if (ok) "downloaded" else paste0("failed_", resp_status(resp)),
+    bytes = if (file_exists(dest_path)) as.numeric(file_size(dest_path)) else 0
+  )
+}
+```
+
+# Scrape year indexes
+
+```{r}
+#| label: scrape-index
+gaceta_index <- map_dfr(years, scrape_year)
+
+gaceta_index |>
+  count(year, name = "n_issues") |>
+  print(n = Inf)
+
+write_csv(gaceta_index, path(dir_pdfs, "gaceta_index.csv"))
+```
+
+# Download PDFs
+
+```{r}
+#| label: download
+#| eval: !expr download_pdfs
+download_log <- gaceta_index |>
+  mutate(
+    result = pmap(
+      list(url, dest_path),
+      function(u, d) {
+        Sys.sleep(pause_sec)
+        download_one(u, d, overwrite = overwrite)
+      }
+    )
+  ) |>
+  unnest(result)
+
+download_log |>
+  count(status) |>
+  print()
+
+write_csv(download_log, path(dir_pdfs, "gaceta_download_log.csv"))
+```
+
+# Inventory summary
+
+```{r}
+#| label: summary
+local_files <- dir_ls(dir_pdfs, glob = "*.pdf")
+
+tibble(
+  n_index_rows = nrow(gaceta_index),
+  n_local_pdfs = length(local_files),
+  total_mb = if (length(local_files)) {
+    round(sum(as.numeric(file_size(local_files))) / 1e6, 1)
+  } else {
+    0
+  },
+  out_dir = as.character(dir_pdfs)
+)
+
+# A tibble: 1 × 4
+#   n_index_rows n_local_pdfs total_mb out_dir             
+#          <int>        <int>    <dbl> <chr>               
+# 1         1017         1012    1223. /home/shares/ohi/OH…
+```
+
+# Next steps for CCE
+
+These PDFs are raw gazette issues. For civic engagement scoring:
+
+1. Run `filter_gacetas_for_llm.qmd` on the server (keyword pre-filter + next batch list).
+2. Paste the generated Agent starter into Cursor Agent mode with
+   `prompts/gaceta_cce_extract_v1_csv.txt`.
+3. Append CSV rows to `derived/gaceta_cce_extract_v1.csv`; say **CONTINUE** for the next batch.
+
+
+We will **not** treat every coastal project filing as civic engagement — only consultation openings and (when available) observation / meeting records.
+
+PDFs and inventory CSVs are written to:
+
+`/home/shares/ohi/OHI_GOC/_raw_data/SEMARNAT_PEIA_gaceta`

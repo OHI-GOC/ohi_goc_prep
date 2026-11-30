@@ -47,7 +47,7 @@ Raw data path on Mazu:
 3. Look at the GoC state summary (yes/no).  
 4. Look at the GoC certification list.  
 5. Make a few simple plots.  
-6. Write notes for a later rescale decision.
+6. Make a quick 0 to 1 resilience peek, then write notes for a later rescale decision.
 
 ```{r setup}
 library(tidyverse)
@@ -66,12 +66,6 @@ knitr::opts_chunk$set(
 # mazu path for the manually downloaded unzipped packages
 raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
 
-local_raw_dir <- here::here("environmental_data_sources/GMAE_environmental_state_data/d2026")
-
-if (!dir.exists(raw_dir) && dir.exists(local_raw_dir)) {
-  message("mazu path not found; using local mirror: ", local_raw_dir)
-  raw_dir <- local_raw_dir
-}
 ```
 
 ```{r goc-constants}
@@ -321,7 +315,7 @@ certification_state_summary_all <- certification_summary_raw %>%
     certified = recode(certified_code, !!!yes_no_labels, .default = certified_code)
   )
 
-# keep only the six goC states
+# keep only the six GoC states
 certification_goc_state_summary <- certification_state_summary_all %>%
   filter(cve_ent %in% goc_state_codes) %>%
   select(year, edition, cve_ent, estado, certified_code, certified) %>%
@@ -336,7 +330,7 @@ How to read that table:
 - There is **no count** here, so the certification list below is the way to get a size.
 
 ```{r plot-goc-yesno}
-# stacked bars: how many goC states said yes / no / other each year
+# stacked bars: how many GoC states said yes / no / other each year
 certification_goc_yesno_table <- certification_goc_state_summary %>%
   count(year, certified, name = "n_states")
 
@@ -346,10 +340,19 @@ certification_goc_yesno_plot <- certification_goc_yesno_table %>%
   ggplot(aes(x = year, y = n_states, fill = certified)) +
   geom_col(position = "stack") +
   labs(
-    title = "how many goC states said yes / no each year",
+    title = "how many GoC states said yes / no each year",
     x = "reference year",
     y = "n states",
     fill = "certified?"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "yes" = "#2ca25f",
+      "no" = "#de2d26",
+      "does not know" = "#969696",
+      "not applicable" = "#cccccc"
+    ),
+    breaks = c("yes", "no", "does not know", "not applicable")
   ) +
   theme_minimal()
 
@@ -393,7 +396,7 @@ for (col in needed_cols) {
   }
 }
 
-# decode the certification type, then keep goC only
+# decode the certification type, then keep GoC only
 certification_goc_list <- certification_list_raw %>%
   mutate(
     cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
@@ -414,11 +417,11 @@ certification_goc_list <- certification_list_raw %>%
   ) %>%
   arrange(year, estado, certified_agency)
 
-certification_goc_list
+kable(certification_goc_list)
 ```
 
 ```{r certification-counts-by-state-year}
-# how many certification rows each goC state listed each year
+# how many certification rows each GoC state listed each year
 certification_goc_counts <- certification_goc_list %>%
   count(year, estado, name = "n_certifications")
 
@@ -433,13 +436,13 @@ certification_goc_state_year
 ```
 
 ```{r plot-certification-counts}
-# line plot: certification rows per goC state over time
+# line plot: certification rows per GoC state over time
 certification_goc_counts_plot <- certification_goc_state_year %>%
   ggplot(aes(x = year, y = n_certifications, color = estado, group = estado)) +
   geom_line() +
   geom_point() +
   labs(
-    title = "listed environmental certifications in goC states",
+    title = "listed environmental certifications in GoC states",
     x = "reference year",
     y = "number of certification rows",
     color = "state"
@@ -450,7 +453,7 @@ ggplotly(certification_goc_counts_plot)
 ```
 
 ```{r certification-types}
-# which kinds of certification were listed, across goC states and years
+# which kinds of certification were listed, across GoC states and years
 certification_goc_types <- certification_goc_list %>%
   count(year, certification_type, name = "n_certifications")
 
@@ -487,13 +490,70 @@ Useful objects saved in this script:
 - `certification_goc_list`  
 - `certification_goc_state_year`
 
-## 6. Notes for a later rescale decision
+## 6. Quick peek: rescale to a 0 to 1 resilience score
 
-- Keep environmental certification in the ecological program resilience composite? (yes / no / maybe)  
-- Use the yes/no answer or the certification count?  
-- Count only certifications still running in the reference year (use start and end years)?  
+This is only a first look, so I can see whether a simple score seems usable.
+
+I use the same idea as the other OHI GoC scripts: take the raw capacity, set the reference high value to the 90th percentile of observed GoC values, then divide and cap at 1. Higher capacity is closer to 1. Zero stays zero.
+
+raw capacity is listed certifications, with 0 when the state said no.
+
+```{r peek-rescale}
+# simple p90 rescale across all observed GoC values in this topic
+quantile_p <- 0.90
+
+rescale_to_resilience <- function(x, quantile_p = 0.90) {
+  x_obs <- x[!is.na(x)]
+  if (length(x_obs) == 0) {
+    return(rep(NA_real_, length(x)))
+  }
+  ref_high <- as.numeric(quantile(x_obs, probs = quantile_p, na.rm = TRUE))
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    ref_high <- max(x_obs, na.rm = TRUE)
+  }
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    return(rep(0, length(x)))
+  }
+  pmin(1, x / ref_high)
+}
+
+certification_goc_resilience_peek <- certification_goc_state_year %>%
+  mutate(
+    raw_capacity = if_else(certified_code == "2", 0, as.numeric(n_certifications)),
+    resilience = rescale_to_resilience(raw_capacity, quantile_p = quantile_p)
+  ) %>%
+  select(year, estado, raw_capacity, resilience) %>%
+  arrange(year, estado)
+
+certification_goc_resilience_peek
+```
+
+```{r plot-resilience-peek}
+# line plot of the quick 0 to 1 peek score
+certification_goc_resilience_peek_plot <- certification_goc_resilience_peek %>%
+  filter(!is.na(resilience)) %>%
+  ggplot(aes(x = year, y = resilience, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title = "quick GoC resilience peek (p90 rescale)",
+    x = "reference year",
+    y = "resilience (0 to 1)",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(certification_goc_resilience_peek_plot)
+```
+
+## 7. Notes for a later rescale decision
+
+- Keep this topic in the ecological program resilience composite? (yes / no / maybe)  
+- Does this simple p90 score look sensible, or do I want a different raw signal?  
+- Any ocean or coastal filter needed?  
 - Any years to drop because the schema is too different?  
-- Confidence in these self reported answers:
+- Confidence in these self reported numbers:
 
 ```{r session}
 sessionInfo()

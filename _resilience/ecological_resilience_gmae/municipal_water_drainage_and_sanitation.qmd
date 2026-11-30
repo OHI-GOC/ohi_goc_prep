@@ -1,0 +1,776 @@
+---
+title: 'OHI GoC: Explore GMAE (Municipal water, drainage and sanitation)'
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+  chunk_output_type: console
+editor_options:
+  chunk_output_type: console
+---
+
+# Explore GMAE: Municipal water, drainage and sanitation
+
+## What this topic is (in plain language)
+
+Each yearly package answers, for every Mexican state:
+
+1. Did the state government run water, drainage and sanitation programs or actions that year?  
+2. How many?  
+3. What were those programs called, what were they for, what theme (rubro) did they fall under, and how were they funded?  
+4. Which municipalities did they cover?
+
+There are **three tables** in each package:
+
+| Table stem | English name | What one row is |
+|---|---|---|
+| `aguaposa` | State summary | One state, one year: yes/no + program count |
+| `proaposa` | Program list | One water, drainage or sanitation program or action reported by a state |
+| `munaposa` | Program municipalities | One municipality linked to one program |
+
+Codes like `1 / 2 / 9` are catalog answers (**yes / no / does not know**).
+
+Raw data path on Mazu:
+
+`/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data`
+
+*Outline of the script:*
+
+1. Find the yearly packages.  
+2. Read the dictionary and catalogs, and put them in English.  
+3. Look at the GoC state summary (yes/no + counts).  
+4. Look at the GoC program list (names, themes, funding).  
+5. Make a few simple plots.  
+6. Make a quick 0 to 1 resilience peek, then write notes for a later rescale decision.
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+library(plotly)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r paths}
+# mazu path for the manually downloaded unzipped packages
+raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
+
+```
+
+```{r goc-constants}
+goc_state_codes <- c("02", "03", "26", "25", "18", "14")
+
+goc_state_names <- c(
+  "02" = "Baja California",
+  "03" = "Baja California Sur",
+  "26" = "Sonora",
+  "25" = "Sinaloa",
+  "18" = "Nayarit",
+  "14" = "Jalisco"
+)
+```
+
+```{r helpers}
+# try utf-8 first, then latin1, because some packages still use latin1
+read_csv_flexible <- function(path, ...) {
+  out <- tryCatch(
+    read_csv(path, show_col_types = FALSE, progress = FALSE, ...),
+    error = function(e) NULL
+  )
+  if (!is.null(out)) return(out)
+  read_csv(
+    path,
+    locale = locale(encoding = "Latin1"),
+    show_col_types = FALSE,
+    progress = FALSE,
+    ...
+  )
+}
+
+# pad state codes to two digits so "2" and "02" match
+pad2 <- function(x) str_pad(as.character(x), 2, pad = "0")
+
+# turn common inegi missing codes into na before converting to numeric
+as_num_clean <- function(x) {
+  x <- as.character(x)
+  x <- na_if(x, "")
+  x <- na_if(x, "NA")
+  x <- na_if(x, "ND")
+  x <- na_if(x, "NSS")
+  x <- na_if(x, "NULL")
+  suppressWarnings(as.numeric(x))
+}
+```
+
+## 1. Find the yearly water, drainage and sanitation packages
+
+```{r find-packages}
+# list every unzipped folder under the raw directory
+folder_paths <- list.dirs(raw_dir, full.names = TRUE, recursive = FALSE)
+
+# keep only water, drainage and sanitation packages, parse census name + edition + reference year
+water_packages <- tibble(path = folder_paths, folder = basename(folder_paths)) %>%
+  mutate(
+    # drop macos duplicate suffixes like " (1)"
+    folder_clean = str_replace(folder, " \\([0-9]+\\)$", ""),
+    folder_clean = str_replace(folder_clean, "^conjunto_de_datos_", ""),
+    census = str_extract(folder_clean, "(cnge|cngspspe)"),
+    edition = as.integer(str_match(folder_clean, "(cnge|cngspspe)([0-9]{4})_csv$")[, 3]),
+    # edition year is usually one year after the reference year in the tables
+    year = edition - 1L,
+    topic_slug = str_replace(folder_clean, "_(cnge|cngspspe)[0-9]{4}_csv$", ""),
+    is_duplicate_name = str_detect(folder, " \\([0-9]+\\)$"),
+    data_dir = file.path(path, "conjunto_de_datos"),
+    dict_dir = file.path(path, "diccionario_de_datos"),
+    catalog_dir = file.path(path, "catalogos")
+  ) %>%
+  filter(!is.na(edition), str_detect(topic_slug, "^(aguapotable_y_drenaje|aguapotable_y_saneamiento)$")) %>%
+  # if both a clean folder and a " (1)" copy exist, keep the clean one
+  group_by(edition) %>%
+  arrange(is_duplicate_name, folder, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(edition)
+
+stopifnot(nrow(water_packages) > 0)
+
+# table of which census years i have for water, drainage and sanitation
+water_census_years_table <- water_packages %>%
+  select(folder, topic_slug, census, edition, year)
+
+water_census_years_table
+
+# hm... the census for 2020 was the CNGSPSPE = Censo Nacional de Gobierno, Seguridad Pública y Sistema Penitenciario Estatales
+# but all subsequent years had CNGE = Censo Nacional de Gobiernos Estatales, which is a third of the CNGSPSPE, the environment part
+```
+
+Notes from that table:
+
+- 2020 still uses the older census name `cngspspe`.  
+- From 2021 onward the packages are labeled `cnge`.  
+- `year` is the reference year inside the tables (edition minus 1).
+- The water package folder is called `aguapotable_y_saneamiento` for the 2020 and 2021 editions and `aguapotable_y_drenaje` from 2022 on.  
+- Program themes are yes/no flags: columns `ru_s3_*` in the early editions and `ru_*` afterwards (more flags were added in 2024).  
+
+## 2. What do the columns mean? (dictionary + catalogs)
+
+I use the **latest edition** dictionary and catalogs, then put the Spanish labels into short English names so the rest of the script is readable.
+
+```{r latest-package}
+# use the newest package as the source of truth for dictionaries and catalogs
+latest_water_package <- water_packages %>%
+  slice_max(edition, n = 1, with_ties = FALSE)
+
+latest_water_package
+```
+
+```{r read-dictionaries}
+# read every dictionary csv in the latest package
+latest_dict_files <- list.files(
+  latest_water_package$dict_dir,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+water_dictionary_table <- map_dfr(latest_dict_files, function(f) {
+  read_csv_flexible(f) %>%
+    rename_with(~ tolower(str_replace(.x, "^\ufeff", ""))) %>%
+    mutate(
+      dictionary_file = basename(f),
+      table_stem = str_match(
+        basename(f),
+        "^diccionario_de_datos_(.*)_(cnge|cngspspe)[0-9]{4}\\.csv$"
+      )[, 2]
+    )
+}) %>%
+  select(table_stem, any_of(c("columna", "descripcion", "codigo_valido")))
+
+# official spanish dictionary: what each column is supposed to mean
+water_dictionary_table
+```
+
+```{r english-column-guide}
+# my own short english guide, so i do not have to keep re-reading the spanish dictionary
+water_column_guide <- tribble(
+  ~table_stem, ~column, ~english_name, ~how_to_read_it,
+  "aguaposa", "entidad_a / cve_ent", "state code", "inegi state id (02 = baja california, etc.)",
+  "aguaposa", "pro_acc_re", "ran water and sanitation programs?", "1 = yes, 2 = no, 9 = does not know, 0 = not applicable",
+  "aguaposa", "pro_num_re", "number of water and sanitation programs", "count of programs or actions reported that year; blank when the answer was no",
+  "proaposa", "id_prog", "program id", "links the program list to the municipality table",
+  "proaposa", "nom_pro", "program name", "name of the program or action",
+  "proaposa", "obj_pro", "program objective", "what the program was meant to do (newer editions)",
+  "proaposa", "ru_redag / ru_redre", "water supply / sewer networks", "1 = the program applied to this theme (2022 onward)",
+  "proaposa", "ru_tragr / ru_dreplu", "wastewater treatment / storm drainage", "1 = the program applied to this theme (2022 onward)",
+  "proaposa", "ru_lluvia", "rainwater harvesting", "1 = the program applied to this theme (2022 onward)",
+  "proaposa", "ru_cumpli / ru_gesson / ru_protec", "legal framework / sustainable extraction / water body protection", "1 = yes, 0 = no; only asked from 2024 on",
+  "proaposa", "rub_otro / e_rub_otro", "other theme / text", "1 = other theme applied, plus free text",
+  "proaposa", "ru_s3_agua / ru_s3_ayd / ru_s3_tra / ru_s3_dp", "early theme flags", "2020 and 2021 packages: water supply, sewer, treatment, storm drainage",
+  "proaposa", "pro_i_m / pro_i_a", "start month / year", "when the program started",
+  "proaposa", "pro_f_m / pro_f_a", "end month / year", "when the program ended",
+  "proaposa", "mnto_fde", "state env agency funding", "pesos from the state environmental agency (newer editions)",
+  "proaposa", "mnto_fod", "other state agency funding", "pesos from other state agencies (newer editions)",
+  "proaposa", "mnto_fto", "total state funding", "total state government funding (newer editions)",
+  "proaposa", "mnto_re", "resources applied (early editions)", "total resources applied, in thousands of pesos (2020 to 2021 packages)",
+  "proaposa", "otro_fin", "other funders?", "1 = yes, 2 = no, 0 = not applicable",
+  "proaposa", "fin_gbm / mnto_gbm", "municipal funding", "whether municipalities helped, and how much",
+  "proaposa", "fin_gbe / mnto_gbe", "foreign government funding", "whether a foreign government helped, and how much",
+  "proaposa", "fin_ong / mnto_ong", "ngo funding", "whether an ngo helped, and how much",
+  "proaposa", "fin_ipr / mnto_ipr", "private funding", "whether private sector helped, and how much",
+  "proaposa", "fin_oti / mnto_oti", "other funding", "whether another funder helped, and how much",
+  "proaposa", "mpios", "municipal coverage", "1 = all municipalities, 2 = some, 0 = not applicable",
+  "munaposa", "id_prog", "program id", "the program this municipality belongs to",
+  "munaposa", "ag_nom_mpi", "municipality name", "municipality linked to a program",
+  "munaposa", "ag_cve_mpi / cve_mun", "municipality code", "inegi municipality id"
+)
+
+water_column_guide
+```
+
+```{r catalog-labels}
+# english labels for the main coded fields i will reuse below
+yes_no_labels <- c(
+  "0" = "not applicable",
+  "1" = "yes",
+  "2" = "no",
+  "9" = "does not know"
+)
+
+# water programs flag every theme they touch (one column per theme), so there is no single theme code
+# column names changed: 2020 to 2021 packages use ru_s3_*, 2022 onward use ru_*
+water_theme_labels <- c(
+  "ru_redag" = "water supply networks",
+  "ru_redre" = "sewer / drainage networks",
+  "ru_tragr" = "wastewater treatment",
+  "ru_dreplu" = "storm drainage",
+  "ru_lluvia" = "rainwater harvesting",
+  "ru_cumpli" = "legal framework compliance",
+  "ru_gesson" = "efficient and sustainable water extraction",
+  "ru_protec" = "protection of surface water bodies",
+  "rub_otro" = "other theme"
+)
+
+# the early ru_s3_* columns map onto the first four newer themes
+water_early_theme_map <- c(
+  "ru_s3_agua" = "ru_redag",
+  "ru_s3_ayd" = "ru_redre",
+  "ru_s3_tra" = "ru_tragr",
+  "ru_s3_dp" = "ru_dreplu"
+)
+
+muni_cover_labels <- c(
+  "0" = "not applicable / no answer",
+  "1" = "all municipalities in the state",
+  "2" = "some municipalities in the state"
+)
+
+# tidy english theme guide
+water_theme_guide <- tibble(
+  theme_column = names(water_theme_labels),
+  early_column = names(water_early_theme_map)[match(names(water_theme_labels), water_early_theme_map)],
+  english_theme = unname(water_theme_labels)
+)
+
+water_theme_guide
+```
+
+```{r read-catalogs}
+# also keep the official catalogs as objects, in case i want to check a code later
+latest_catalog_files <- list.files(
+  latest_water_package$catalog_dir,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+water_catalogs <- set_names(
+  map(latest_catalog_files, read_csv_flexible),
+  basename(latest_catalog_files)
+)
+
+# peek one by one only if i need to; names() is enough for now
+names(water_catalogs)
+
+# example: yes/no codes for "did the state run water and sanitation programs?"
+water_pro_acc_catalog_name <- names(water_catalogs)[
+  str_detect(names(water_catalogs), "pro_acc_re")
+][[1]]
+
+water_pro_acc_catalog <- water_catalogs[[water_pro_acc_catalog_name]]
+
+water_pro_acc_catalog
+```
+
+## 3. State summary for GoC (`aguaposa`)
+
+This is the simplest table: **one row per state per year**.
+
+```{r read-state-summary}
+# find the aguaposa summary csv inside each yearly package
+water_summary_files <- water_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^aguaposa_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+# stack all years into one raw table
+water_state_summary_raw <- water_summary_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+# older years use entidad_a; 2025 uses cve_ent
+needed_cols <- c("cve_ent", "entidad_a", "pro_acc_re", "pro_num_re")
+# make sure every column i use exists, because the schema changes across editions
+for (col in needed_cols) {
+  if (!col %in% names(water_state_summary_raw)) {
+    water_state_summary_raw[[col]] <- NA_character_
+  }
+}
+
+# decode the yes/no and count fields into readable columns
+water_state_summary_all <- water_state_summary_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    ran_programs_code = as.character(pro_acc_re),
+    ran_programs = recode(ran_programs_code, !!!yes_no_labels, .default = ran_programs_code),
+    n_programs = as_num_clean(pro_num_re),
+    # when the state says no, the count is blank; treat that as 0 programs
+    n_programs_or_zero = if_else(ran_programs_code == "2", 0, n_programs)
+  )
+
+# keep only the six GoC states
+water_goc_state_summary <- water_state_summary_all %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(year, edition, cve_ent, estado, ran_programs_code, ran_programs, n_programs, n_programs_or_zero) %>%
+  arrange(year, cve_ent)
+
+water_goc_state_summary
+```
+
+How to read that table:
+
+- `ran_programs = yes` means the state said it executed water and sanitation programs that year.  
+- `n_programs` is the reported count, and it is blank when the state said no.  
+- `n_programs_or_zero` fills those blanks with **0** so states can be compared.  
+- This count is the most obvious raw signal if I later want a 0 to 1 resilience score.
+
+```{r plot-goc-counts}
+# line plot: how many water and sanitation programs each GoC state reported over time
+water_goc_counts_plot <- water_goc_state_summary %>%
+  filter(!is.na(n_programs_or_zero)) %>%
+  ggplot(aes(x = year, y = n_programs_or_zero, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "reported water and sanitation programs in GoC states",
+    x = "reference year",
+    y = "number of programs",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(water_goc_counts_plot)
+```
+
+```{r plot-goc-yesno}
+# stacked bars: how many GoC states said yes / no / other each year
+water_goc_yesno_table <- water_goc_state_summary %>%
+  count(year, ran_programs, name = "n_states")
+
+water_goc_yesno_table
+
+water_goc_yesno_plot <- water_goc_yesno_table %>%
+  ggplot(aes(x = year, y = n_states, fill = ran_programs)) +
+  geom_col(position = "stack") +
+  labs(
+    title = "how many GoC states said yes / no each year",
+    x = "reference year",
+    y = "n states",
+    fill = "ran programs?"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "yes" = "#2ca25f",
+      "no" = "#de2d26",
+      "does not know" = "#969696",
+      "not applicable" = "#cccccc"
+    ),
+    breaks = c("yes", "no", "does not know", "not applicable")
+  ) +
+  theme_minimal()
+
+ggplotly(water_goc_yesno_plot)
+```
+
+## 4. Program list for GoC (`proaposa`)
+
+This table is where I can see **what kinds of water work** states reported (water supply networks, sewer networks, wastewater treatment, storm drainage, and so on). A program can flag several themes at once.
+
+```{r read-programs}
+# find the proaposa program-list csv inside each yearly package
+water_program_files <- water_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^proaposa_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+# stack all program rows across years
+water_programs_raw <- water_program_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+needed_cols <- c(
+  "cve_ent", "entidad_a", "nom_pro", "obj_pro", "pro_i_a", "pro_f_a", "mnto_fto", "mnto_re", "mpios", "id_prog",
+  names(water_theme_labels), names(water_early_theme_map)
+)
+# make sure every column i use exists, because the schema changes across editions
+for (col in needed_cols) {
+  if (!col %in% names(water_programs_raw)) {
+    water_programs_raw[[col]] <- NA_character_
+  }
+}
+
+# decode themes + funding + coverage, then keep GoC only
+water_goc_programs <- water_programs_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    # fold the early ru_s3_* flags into the newer ru_* names
+    ru_redag = coalesce(ru_redag, ru_s3_agua),
+    ru_redre = coalesce(ru_redre, ru_s3_ayd),
+    ru_tragr = coalesce(ru_tragr, ru_s3_tra),
+    ru_dreplu = coalesce(ru_dreplu, ru_s3_dp),
+    state_funding_total = as_num_clean(mnto_fto),
+    early_funding_applied = as_num_clean(mnto_re),
+    municipal_coverage = recode(
+      as.character(mpios),
+      !!!muni_cover_labels,
+      .default = as.character(mpios)
+    )
+  ) %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  # a program can have several themes, so list them in one readable text column
+  rowwise() %>%
+  mutate(
+    themes = {
+      flags <- c_across(all_of(names(water_theme_labels)))
+      hit <- names(water_theme_labels)[!is.na(flags) & flags == "1"]
+      if (length(hit) == 0) NA_character_ else paste(unname(water_theme_labels[hit]), collapse = "; ")
+    }
+  ) %>%
+  ungroup() %>%
+  select(
+    year, edition, id_prog, cve_ent, estado,
+    program_name = nom_pro,
+    objective = obj_pro,
+    themes,
+    all_of(names(water_theme_labels)),
+    start_year = pro_i_a,
+    end_year = pro_f_a,
+    state_funding_total,
+    early_funding_applied,
+    municipal_coverage
+  ) %>%
+  arrange(year, estado)
+
+water_goc_programs
+```
+
+```{r peek-program-names}
+# how many program rows in total, and how many unique names; repeats can mean the same program was reported in several years
+water_goc_program_name_counts <- tibble(
+  n_program_rows = nrow(water_goc_programs),
+  n_unique_names = n_distinct(water_goc_programs$program_name)
+)
+
+water_goc_program_name_counts
+
+water_goc_unique_program_names <- sort(unique(water_goc_programs$program_name))
+
+water_goc_unique_program_names
+```
+
+```{r program-counts-by-state-year}
+# how many program rows each GoC state reported each year
+water_goc_program_counts <- water_goc_programs %>%
+  count(year, estado, name = "n_program_rows")
+
+water_goc_program_counts
+```
+
+```{r programs-latest-peek}
+# look at the actual program names in the latest year
+latest_water_year <- max(water_goc_programs$year, na.rm = TRUE)
+
+water_goc_programs_latest <- water_goc_programs %>%
+  filter(year == latest_water_year) %>%
+  select(estado, program_name, themes, state_funding_total, municipal_coverage)
+
+water_goc_programs_latest
+```
+
+```{r plot-themes}
+# one program can have several themes, so first turn the flags into one row per program and theme
+water_goc_program_themes <- water_goc_programs %>%
+  pivot_longer(
+    cols = all_of(names(water_theme_labels)),
+    names_to = "theme_column",
+    values_to = "flag"
+  ) %>%
+  filter(flag == "1") %>%
+  mutate(theme = unname(water_theme_labels[theme_column]))
+
+# theme mix over time across all GoC states
+water_goc_themes_by_year <- water_goc_program_themes %>%
+  count(year, theme, name = "n_program_rows")
+
+water_goc_themes_by_year
+
+water_goc_themes_plot <- water_goc_themes_by_year %>%
+  ggplot(aes(x = year, y = n_program_rows, fill = theme)) +
+  geom_col() +
+  labs(
+    title = "GoC water and sanitation programs by theme over time",
+    x = "reference year",
+    y = "n program-theme rows",
+    fill = "theme"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+ggplotly(water_goc_themes_plot)
+```
+
+```{r plot-themes-by-state-latest}
+# theme mix by state in the latest year only
+water_goc_themes_latest <- water_goc_program_themes %>%
+  filter(year == latest_water_year) %>%
+  count(estado, theme, name = "n_program_rows")
+
+water_goc_themes_latest
+
+water_goc_themes_latest_plot <- water_goc_themes_latest %>%
+  ggplot(aes(x = reorder(estado, n_program_rows, sum), y = n_program_rows, fill = theme)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = paste("GoC water and sanitation program themes in", latest_water_year),
+    x = NULL,
+    y = "n program-theme rows",
+    fill = "theme"
+  ) +
+  theme_minimal()
+
+ggplotly(water_goc_themes_latest_plot)
+```
+
+## 5. Optional: municipalities linked to programs (`munaposa`)
+
+Useful if I later want to know whether programs reach coastal municipalities. For a first resilience score, the state summary may be enough.
+
+```{r read-muni}
+# find the munaposa municipality-link csv inside each yearly package
+water_muni_files <- water_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^munaposa_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+water_muni_raw <- water_muni_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+needed_cols <- c("cve_ent", "entidad_a", "id_prog", "ag_nom_mpi")
+# make sure every column i use exists, because the schema changes across editions
+for (col in needed_cols) {
+  if (!col %in% names(water_muni_raw)) {
+    water_muni_raw[[col]] <- NA_character_
+  }
+}
+
+# GoC municipality-program links
+water_goc_muni_links <- water_muni_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    municipality = ag_nom_mpi
+  ) %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(year, edition, estado, id_prog, municipality)
+
+# counts of municipality links by state and year
+water_goc_muni_counts <- water_goc_muni_links %>%
+  count(year, estado, name = "n_muni_links")
+
+water_goc_muni_counts
+```
+
+```{r muni-latest-peek}
+# top municipalities linked to programs in the latest year
+water_goc_muni_latest_top <- water_goc_muni_links %>%
+  filter(year == latest_water_year) %>%
+  count(estado, municipality, name = "n_links") %>%
+  arrange(estado, desc(n_links)) %>%
+  group_by(estado) %>%
+  slice_head(n = 8) %>%
+  ungroup()
+
+water_goc_muni_latest_top
+```
+
+## 6. What information is available here? (short takeaways)
+
+From this topic, I can know for each GoC state and year:
+
+1. Whether the state reported water and sanitation programs (`ran_programs`).  
+2. How many programs it reported (`n_programs`, and `n_programs_or_zero`).  
+3. The names and objectives of those programs.  
+4. The theme mix (water supply, sewer networks, wastewater treatment, storm drainage, and so on), for editions that use the current theme catalog.  
+5. Rough state funding amounts when they filled them in.  
+6. Whether programs covered all or some municipalities, and which ones.
+
+What I **cannot** know from this alone:
+
+- How many people gained water or sanitation service.  
+- Whether wastewater treatment plants actually operate or meet standards.  
+- Whether the programs are coastal or marine.  
+
+First look at the local mirror: most GoC states answered yes in most years, with Jalisco reporting the largest recent counts, and Baja California and Sinaloa answering no in some years.
+
+For an ecological program resilience score, the cleanest first option is probably:
+
+**raw capacity = `n_programs_or_zero` (0 when `ran_programs = no`)**, then rescale across GoC.
+
+Useful objects saved in this script:
+
+- `water_census_years_table`  
+- `water_dictionary_table`  
+- `water_column_guide`  
+- `water_theme_guide`  
+- `water_goc_state_summary`  
+- `water_goc_programs`  
+- `water_goc_muni_links`
+
+## 7. Quick peek: rescale to a 0 to 1 resilience score
+
+This is only a first look, so I can see whether a simple score seems usable.
+
+I use the same idea as the other OHI GoC scripts: take the raw capacity, set the reference high value to the 90th percentile of observed GoC values, then divide and cap at 1. Higher capacity is closer to 1. Zero stays zero.
+
+raw capacity is `n_programs_or_zero` (0 when the state said no).
+
+```{r peek-rescale}
+# simple p90 rescale across all observed GoC values in this topic
+quantile_p <- 0.90
+
+rescale_to_resilience <- function(x, quantile_p = 0.90) {
+  x_obs <- x[!is.na(x)]
+  if (length(x_obs) == 0) {
+    return(rep(NA_real_, length(x)))
+  }
+  ref_high <- as.numeric(quantile(x_obs, probs = quantile_p, na.rm = TRUE))
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    ref_high <- max(x_obs, na.rm = TRUE)
+  }
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    return(rep(0, length(x)))
+  }
+  pmin(1, x / ref_high)
+}
+
+water_goc_resilience_peek <- water_goc_state_summary %>%
+  mutate(
+    raw_capacity = n_programs_or_zero,
+    resilience = rescale_to_resilience(raw_capacity, quantile_p = quantile_p)
+  ) %>%
+  select(year, estado, raw_capacity, resilience) %>%
+  arrange(year, estado)
+
+water_goc_resilience_peek
+```
+
+```{r plot-resilience-peek}
+# line plot of the quick 0 to 1 peek score
+water_goc_resilience_peek_plot <- water_goc_resilience_peek %>%
+  filter(!is.na(resilience)) %>%
+  ggplot(aes(x = year, y = resilience, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title = "quick GoC resilience peek (p90 rescale)",
+    x = "reference year",
+    y = "resilience (0 to 1)",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(water_goc_resilience_peek_plot)
+```
+
+## 8. Notes for a later rescale decision
+
+- Keep this topic in the ecological program resilience composite? (yes / no / maybe)  
+- Does this simple p90 score look sensible, or do I want a different raw signal?  
+- Any ocean or coastal filter needed?  
+- Any years to drop because the schema is too different?  
+- Confidence in these self reported numbers:
+
+```{r session}
+sessionInfo()
+```
