@@ -1,0 +1,591 @@
+---
+title: 'OHI GoC: Ecological program resilience (biodiversity and ecosystems)'
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+  chunk_output_type: console
+editor_options:
+  chunk_output_type: console
+---
+
+# Biodiversity and ecosystems program density
+
+In this script I will turn the INEGI GMAE / CNGE state reports on biodiversity and ecosystem programs into an ecological program resilience score for the GoC.
+
+A score of 1 means the highest density of biodiversity programs that I observe anywhere in the GoC in any year. A score of 0 means no biodiversity program happened in that year and region.
+
+This is a measure of government capacity (did programs reach the region, and how many for the size of its territory). It is not a measure of habitat condition, nor are any of these resiliences!!
+
+## How I build the score
+
+1. I found which programs reach the municipalities that make up each GoC region. A program that says it covers all the municipalities of its state reaches every GoC municipality of that state. A program that covers only some municipalities reaches the ones listed in the municipality table, and I keep only the listed municipalities that are in the GoC.
+2. For each region and year I count the distinct programs that reach it. If the state said it ran no programs, the count is 0.
+3. I measure the area of each region by adding up the INEGI polygons of its municipalities, and I divide the count by that area. This gives programs per 10,000 km2, so large and small regions can be compared.
+4. I divide each density by the maximum density across all regions and all years. The best region and year gets 1, at least for now.  We can consider a different way to rescale if we feel this is too strict. 
+
+## Things to keep in mind
+
+- I use the whole area of each municipality, even if only part of it drains to the Gulf.  
+- A program that covers all the municipalities of a state counts once in every region of that state, so a statewide program raises the density of each of those regions.
+- Programs that say they cover some municipalities but have no rows in the municipality table cannot be placed, so they drop out. I print how many there are in the script.
+- Dividing by area favors small regions and penalizes large ones. If that looks wrong after the first run, population or coastal length could replace area as the way to standardize across regions.
+- Programs are self reported, and I do not weight them by funding, size, or quality, mostly because we do not have information on this (reports of funding was sparse here).
+
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+library(sf)
+library(plotly)
+library(mapview)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r paths}
+# first, the unzipped GMAE packages that i downloaded by hand to mazu
+raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
+
+# inegi municipal polygons, where each municipality has a 5 digit id (state code plus municipality code)
+municipal_poly_dir <- "/home/shares/ohi/OHI_GOC/spatial/delimitaciones_frontera_municipales_inegi"
+
+# the table that tells us which GoC municipalities belong to which rgn_id
+mun_path <- "/home/shares/ohi/OHI_GOC/spatial/municipality_to_rgnid/municipality_to_rgnid_update.csv"
+
+# the ohi region polygons, which i only need for the map at the end
+regions_dir <- "/home/shares/ohi/OHI_GOC/spatial/OHI_regions"
+
+# and this is where I save the results, on Mazu plus a copy for github
+output_dir <- "/home/shares/ohi/OHI_GOC/goal_prep/resilience/ecological_program_resilience/output"
+github_dir <- here::here("_resilience/ecological_resilience_gmae/output")
+```
+
+```{r constants}
+# the GMAE topic folder that we are working with, and the name I give this pillar in the output files
+topic_name <- "biodiversidad_y_ecosistemas"
+pillar <- "biodiversidad_y_ecosistemas"
+file_stub <- "biodiversity_resilience"
+
+# what counts as a perfect score of 1? using 1 here means the maximum density, and 0.9 would mean the 90th percentile (anything higher gets capped at 1)
+ref_quantile <- 1
+
+# we will report densities per this many km2, so the numbers are easy to read
+per_km2 <- 10000
+
+# here are the region names, and the color that each region keeps in every plot
+region_labels <- c(
+  region_1 = "Western Upper Gulf",
+  region_2 = "Western Midriff Islands",
+  region_3 = "Western Central Gulf",
+  region_4 = "Western Southern Gulf",
+  region_5 = "Eastern Upper Gulf",
+  region_6 = "Eastern Midriff Islands",
+  region_7 = "Southern Sonora Coast",
+  region_8 = "Sinaloa Coast",
+  region_9 = "Southeastern Gulf"
+)
+
+region_colors <- c(
+  "Western Upper Gulf" = "#C03729",
+  "Western Midriff Islands" = "#E68C7C",
+  "Western Central Gulf" = "#FC8F24",
+  "Western Southern Gulf" = "#DCAA38",
+  "Eastern Upper Gulf" = "#CBD2A0",
+  "Eastern Midriff Islands" = "#98A25A",
+  "Southern Sonora Coast" = "#747428",
+  "Sinaloa Coast" = "#627391",
+  "Southeastern Gulf" = "#8D61A9",
+  "INDEX" = "#111111"
+)
+```
+
+## 1. The GoC municipalities and their regions
+
+Each row of the mapping table is one GoC municipality, with its INEGI state code (`E03`), its INEGI municipality code (`E04`), and the `rgn_id` that it belongs to.  I made the 5 digit `cvegeo` (2 digit state plus 3 digit municipality) because that is the code that the polygons use so it allows me to join them.
+
+```{r gulf-municipalities}
+gulf_municipalities <- read_csv(mun_path, show_col_types = FALSE) %>%
+  transmute(
+    cvegeo = sprintf("%02d%03d", as.integer(E03), as.integer(E04)),
+    cve_ent = sprintf("%02d", as.integer(E03)),
+    # some municipality names have a sneaky unicode space at the end, so str_squish cleans that up
+    municipio = str_squish(municipio),
+    estado = str_squish(estado),
+    rgn_id = as.character(rgn_id)
+  )
+
+# now i make sure that every municipality shows up only once
+stopifnot(!anyDuplicated(gulf_municipalities$cvegeo))
+
+# next we grab the INEGI codes of the GoC states from the mapping table
+goc_state_codes <- unique(gulf_municipalities$cve_ent)
+
+# and i look at how many GoC municipalities each state has in each region
+gulf_municipalities %>%
+  count(rgn_id, estado, name = "n_municipalities") %>%
+  arrange(rgn_id, estado)
+```
+
+## 2. Area of each region from the INEGI municipal polygons
+
+I project the polygons to a coordinate system in meters (Mexico ITRF2008 / LCC, EPSG 6372, the same one the OHI region polygons use), measure each municipality in km2, and add up the municipalities of each region.
+
+```{r municipal-area}
+# first we read in the municipal polygons
+municipal_polygons <- st_read(file.path(municipal_poly_dir, "INEGI_Municipal_.shp"), quiet = TRUE)
+
+# then we measure each municipality in km2
+municipal_area <- municipal_polygons %>%
+  st_transform(6372) %>%
+  mutate(area_km2 = as.numeric(st_area(geometry)) / 1e6) %>%
+  st_drop_geometry() %>%
+  transmute(cvegeo = ID, area_km2)
+
+# now we give that area to the GoC municipalities, and stop if any of them is missing a polygon
+gulf_municipalities <- gulf_municipalities %>%
+  left_join(municipal_area, by = "cvegeo")
+
+stopifnot(!anyNA(gulf_municipalities$area_km2))
+
+# and we add up the area and the number of municipalities in each region
+region_area <- gulf_municipalities %>%
+  group_by(rgn_id) %>%
+  summarise(
+    n_municipalities = n(),
+    area_km2 = sum(area_km2),
+    .groups = "drop"
+  ) %>%
+  arrange(as.integer(str_remove(rgn_id, "Region_")))
+
+region_area
+```
+
+## 3. Find the yearly packages and read the tables
+
+The table called `biodiver` is the state summary with a yes or no answer.
+The table called `probiodi` is the program list, with one row for each program.
+The table called `munbiodi` links programs to municipalities, and it only has rows for programs that cover some (not all) municipalities.
+
+The edition year in the folder name is one year after the reference year in the tables, so I subtract one to get the reference year.
+
+```{r find-packages}
+# first we list every unzipped folder, and pull the census name and edition out of the folder name
+biodiversity_packages <- tibble(path = list.dirs(raw_dir, full.names = TRUE, recursive = FALSE)) %>%
+  mutate(
+    folder = basename(path),
+    # i drop the macos copy suffix (like " (1)") and the prefix on the 2025 names
+    folder_clean = str_replace(folder, " \\([0-9]+\\)$", ""),
+    folder_clean = str_replace(folder_clean, "^conjunto_de_datos_", ""),
+    edition = as.integer(str_match(folder_clean, "(cnge|cngspspe)([0-9]{4})_csv$")[, 3]),
+    year = edition - 1L,
+    topic = str_replace(folder_clean, "_(cnge|cngspspe)[0-9]{4}_csv$", ""),
+    is_duplicate_name = str_detect(folder, " \\([0-9]+\\)$"),
+    data_dir = file.path(path, "conjunto_de_datos")
+  ) %>%
+  # now we keep only the topic that we want
+  filter(topic == topic_name, !is.na(edition)) %>%
+  # if an edition has both a clean folder and a " (1)" copy, we keep the clean one
+  group_by(edition) %>%
+  arrange(is_duplicate_name, folder, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(edition) %>%
+  # now we find the 3 csv files that i need inside each package
+  mutate(
+    summary_file = map_chr(data_dir, ~ list.files(.x, pattern = "^biodiver_.*\\.csv$", full.names = TRUE)[1]),
+    program_file = map_chr(data_dir, ~ list.files(.x, pattern = "^probiodi_.*\\.csv$", full.names = TRUE)[1]),
+    municipality_file = map_chr(data_dir, ~ list.files(.x, pattern = "^munbiodi_.*\\.csv$", full.names = TRUE)[1])
+  )
+
+stopifnot(nrow(biodiversity_packages) > 0)
+
+biodiversity_packages %>%
+  select(folder, edition, year, summary_file, program_file, municipality_file)
+```
+
+```{r read-tables}
+# the older editions call the state column entidad_a and the municipality column ag_cve_mpi
+# ...but the 2025 edition calls them cve_ent and cve_mun
+# when we stack the editions, a year that does not have a column gets NA there, so coalesce just picks whichever one exists!
+
+# the state summary, with one row per state and year
+biodiversity_summary_raw <- biodiversity_packages %>%
+  mutate(data = map(summary_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"))
+
+# the program list, with one row per program (mpios tells us if it covers all (1) or some (2) municipalities)
+biodiversity_programs_raw <- biodiversity_packages %>%
+  mutate(data = map(program_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"))
+
+# and the municipality links, with one row per program and municipality
+biodiversity_links_raw <- biodiversity_packages %>%
+  mutate(data = map(municipality_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(
+    cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"),
+    cve_mun = str_pad(coalesce(na_if(cve_mun, ""), na_if(ag_cve_mpi, "")), 3, pad = "0"),
+    cvegeo = paste0(cve_ent, cve_mun)
+  )
+```
+
+## 4. Which programs reach which GoC regions
+
+The program list gives `mpios`: 1 means the program covers all the municipalities of its state, and 2 means it covers some of them.
+
+1. For programs that cover all municipalities, I link the program to every GoC municipality in its state.
+2. For programs that cover some municipalities, I link the program to the municipalities in the municipality table, and I keep only the ones that are GoC municipalities.
+3. I turn the municipality links into region links, and I count each program once per region, even if it reaches several municipalities of that region.
+
+```{r program-links}
+# now we keep just the GoC programs, one row each (id_prog is only unique inside an edition, so I keep the edition too)
+biodiversity_programs_goc <- biodiversity_programs_raw %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(edition, year, cve_ent, id_prog, mpios)
+
+# programs that cover all municipalities get linked to every GoC municipality in their state
+biodiversity_links_all <- biodiversity_programs_goc %>%
+  filter(mpios == "1") %>%
+  inner_join(
+    select(gulf_municipalities, cve_ent, cvegeo, rgn_id),
+    by = "cve_ent",
+    relationship = "many-to-many"
+  )
+
+# programs that cover some municipalities get linked to the ones in the link table that are in the GoC
+biodiversity_links_some <- biodiversity_programs_goc %>%
+  filter(mpios == "2") %>%
+  inner_join(
+    select(biodiversity_links_raw, edition, id_prog, cvegeo),
+    by = c("edition", "id_prog"),
+    relationship = "many-to-many"
+  ) %>%
+  inner_join(
+    select(gulf_municipalities, cvegeo, rgn_id),
+    by = "cvegeo"
+  )
+
+# finally we boil it down to one row per program and region
+biodiversity_program_region <- bind_rows(biodiversity_links_all, biodiversity_links_some) %>%
+  distinct(year, cve_ent, id_prog, rgn_id)
+```
+
+### Check point
+
+**Check point: let's look at how every GoC program was handled.**
+
+- `all municipalities` and `some municipalities` come from `mpios`.
+
+- `reaches the GoC` is TRUE when the program is linked to at least one GoC region.
+
+- A program that covers some municipalities but is not in the GoC is outside the area I score, which is fine.
+
+- A program that covers some municipalities and has no rows in the municipality table cannot be placed, so it shows up as FALSE here and drops out.
+
+```{r check-program-links}
+biodiversity_program_check <- biodiversity_programs_goc %>%
+  mutate(
+    coverage = case_when(
+      mpios == "1" ~ "all municipalities",
+      mpios == "2" ~ "some municipalities",
+      TRUE ~ "not stated"
+    )
+  ) %>%
+  left_join(
+    count(biodiversity_program_region, year, cve_ent, id_prog, name = "n_regions"),
+    by = c("year", "cve_ent", "id_prog")
+  ) %>%
+  mutate(reaches_goc = !is.na(n_regions))
+
+# first, the overall picture
+biodiversity_program_check %>%
+  count(coverage, reaches_goc)
+
+# and these are the programs that say some municipalities but have no rows in the municipality table (i expect few or none)
+biodiversity_program_check %>%
+  filter(coverage == "some municipalities", !reaches_goc) %>%
+  anti_join(biodiversity_links_raw, by = c("edition", "id_prog"))
+```
+
+## 5. Raw program count for each GoC region
+
+In the summary table, `pro_acc_bi` is the answer to "did the state run biodiversity programs" (1 is yes, 2 is no, 9 is does not know, 0 is not applicable).
+
+My rules are:
+
+1. If the state listed programs, the region count is the number of distinct programs that reach the region. This is 0 when none of the listed programs reach the region.
+2. If the state listed no programs and said no or not applicable, the count is 0.
+3. If the state listed no programs and said it did not know, or left the answer blank, the count is missing and I do not score that year for that state.
+4. A region with several states (for ex, Region_9) is missing only if both of its states are missing.
+
+```{r state-status}
+# first we pull the yes or no answer for each GoC state and year
+biodiversity_summary_goc <- biodiversity_summary_raw %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  transmute(year, edition, cve_ent, answer = pro_acc_bi)
+
+# there should be exactly one summary row for each state and year, so i check that
+stopifnot(!anyDuplicated(biodiversity_summary_goc[c("year", "cve_ent")]))
+
+# then we count how many programs each state listed, and flag whether we know what the state did that year
+biodiversity_state_status <- biodiversity_summary_goc %>%
+  left_join(
+    count(biodiversity_programs_goc, year, cve_ent, name = "n_listed"),
+    by = c("year", "cve_ent")
+  ) %>%
+  mutate(
+    n_listed = coalesce(n_listed, 0L),
+    answer_known = answer %in% c("1", "2", "0"),
+    state_known = answer_known | n_listed > 0
+  )
+
+biodiversity_state_status %>%
+  arrange(cve_ent, year)
+```
+
+```{r region-capacity}
+# which states are in each region?
+region_states <- gulf_municipalities %>%
+  distinct(rgn_id, cve_ent)
+
+# for each region and year, do we know what at least one of its states did?
+biodiversity_region_known <- region_states %>%
+  left_join(biodiversity_state_status, by = "cve_ent", relationship = "many-to-many") %>%
+  group_by(rgn_id, year) %>%
+  summarise(any_state_known = any(state_known), .groups = "drop")
+
+# then we count the distinct programs that reach each region and year
+biodiversity_region_counts <- biodiversity_program_region %>%
+  count(rgn_id, year, name = "n_programs")
+
+biodiversity_region_capacity <- biodiversity_region_known %>%
+  left_join(biodiversity_region_counts, by = c("rgn_id", "year")) %>%
+  mutate(
+    raw_count = case_when(
+      !any_state_known ~ NA_real_,
+      TRUE ~ as.numeric(coalesce(n_programs, 0L))
+    )
+  ) %>%
+  select(rgn_id, year, raw_count)
+
+# a quick region by year table of counts, so we can see the pattern before standardizing
+biodiversity_region_capacity %>%
+  pivot_wider(names_from = year, values_from = raw_count) %>%
+  arrange(as.integer(str_remove(rgn_id, "Region_")))
+```
+
+## 6. Divide by area and rescale to 0 to 1
+
+```{r score}
+# first we turn the raw count into a density, per 10,000 km2 of region area
+biodiversity_region_scores <- biodiversity_region_capacity %>%
+  left_join(select(region_area, rgn_id, area_km2), by = "rgn_id") %>%
+  mutate(density = raw_count / area_km2 * per_km2)
+
+# now we find the density that earns a score of 1 (the maximum when ref_quantile is 1)
+biodiversity_ref_high <- as.numeric(
+  quantile(biodiversity_region_scores$density, probs = ref_quantile, na.rm = TRUE, names = FALSE)
+)
+
+# resilience is just the density divided by that reference, capped at 1
+# and if the reference were 0 (no programs anywhere), every value we observed would get 0
+biodiversity_region_scores <- biodiversity_region_scores %>%
+  mutate(
+    resilience = case_when(
+      is.na(density) ~ NA_real_,
+      biodiversity_ref_high > 0 ~ pmin(1, density / biodiversity_ref_high),
+      TRUE ~ 0
+    ),
+    resilience = round(resilience, 4),
+    pillar = pillar
+  )
+
+biodiversity_reference <- tibble(
+  ref_quantile = ref_quantile,
+  programs_per_10k_km2_at_score_1 = biodiversity_ref_high
+)
+
+biodiversity_reference
+
+biodiversity_region_scores %>%
+  select(year, rgn_id, raw_count, area_km2, density, resilience) %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_")))
+```
+
+```{r sensitivity}
+# just out of curiosity, how different would the reference be with the 90th percentile instead of the maximum?
+biodiversity_reference_check <- tibble(
+  reference = c("maximum", "90th percentile"),
+  programs_per_10k_km2 = quantile(
+    biodiversity_region_scores$density,
+    probs = c(1, 0.9),
+    na.rm = TRUE,
+    names = FALSE
+  )
+)
+
+biodiversity_reference_check # pretty different
+```
+
+## 7. Save the region scores
+
+I save two files, each one to mazu and to the github folder.
+
+1. `biodiversity_resilience_rgn.csv` has only `rgn_id`, `year`, and `resilience_score`. Years with no score are left out.
+2. `biodiversity_resilience_rgn_detail.csv` has everything else for every region and year: the region name, the pillar, the program count, the area, the density (programs per 10,000 km2), the density that equals a score of 1, and the score. Years with no score stay in this file as missing values, so I can see why they are missing.
+
+```{r save}
+# file 1 is just the score
+biodiversity_scores_rgn <- biodiversity_region_scores %>%
+  filter(!is.na(resilience)) %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_"))) %>%
+  transmute(rgn_id, year, resilience_score = resilience)
+
+# file 2 has all the details
+biodiversity_detail_rgn <- biodiversity_region_scores %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_"))) %>%
+  transmute(
+    rgn_id,
+    region_name = unname(region_labels[str_to_lower(rgn_id)]),
+    year,
+    pillar,
+    n_programs = raw_count,
+    area_km2 = round(area_km2, 2),
+    programs_per_10k_km2 = round(density, 4),
+    programs_per_10k_km2_at_score_1 = round(biodiversity_ref_high, 4),
+    resilience_score = resilience
+  )
+
+# and a quick look at the latest year
+biodiversity_detail_rgn %>%
+  filter(year == max(year))
+
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(github_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+
+```{r write-files}
+write_csv(biodiversity_scores_rgn, file.path(output_dir, paste0(file_stub, "_rgn.csv")))
+write_csv(biodiversity_detail_rgn, file.path(output_dir, paste0(file_stub, "_rgn_detail.csv")))
+write_csv(biodiversity_scores_rgn, file.path(github_dir, paste0(file_stub, "_rgn.csv")))
+write_csv(biodiversity_detail_rgn, file.path(github_dir, paste0(file_stub, "_rgn_detail.csv")))
+
+list.files(output_dir, pattern = file_stub)
+```
+
+## 8. Plots
+
+I love making line plots with plotly, so I can hover over the points haha.  Note that the black line is the mean of the nine regions, which I call INDEX.
+
+```{r plot-data}
+# the region names go on every row, so each region keeps its own color in every plot
+biodiversity_plot_data <- biodiversity_region_scores %>%
+  filter(!is.na(density)) %>%
+  mutate(region_name = unname(region_labels[str_to_lower(rgn_id)])) %>%
+  select(year, region_name, raw_count, density, resilience)
+
+# the mean of the regions for each year, which is our INDEX line
+biodiversity_goc_mean <- biodiversity_plot_data %>%
+  group_by(year) %>%
+  summarise(density = mean(density), resilience = mean(resilience), .groups = "drop") %>%
+  mutate(region_name = "INDEX")
+
+# now we put the regions and the mean together, with the legend in the order of region_colors
+biodiversity_plot_data <- bind_rows(biodiversity_plot_data, biodiversity_goc_mean) %>%
+  mutate(region_name = factor(region_name, levels = names(region_colors))) %>%
+  arrange(region_name, year)
+```
+
+```{r plot-density}
+# first the density, before we rescale it
+plot_ly(
+  biodiversity_plot_data,
+  x = ~year,
+  y = ~density,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers"
+) %>%
+  layout(
+    title = "Biodiversity programs per 10,000 km2",
+    xaxis = list(title = "Reference year", dtick = 1),
+    yaxis = list(title = "Programs per 10,000 km2", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+```
+
+```{r plot-resilience}
+plot_ly(
+  biodiversity_plot_data,
+  x = ~year,
+  y = ~resilience,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers"
+) %>%
+  layout(
+    title = "Biodiversity ecological program resilience",
+    xaxis = list(title = "Reference year", dtick = 1),
+    yaxis = list(title = "Resilience (1 is the highest density in the GoC)", range = c(0, 1.05)),
+    legend = list(title = list(text = "Region"))
+  )
+```
+
+The map shows the resilience of one year on the marine polygon of each region. You can change `map_year` to look at a different year. Click a region to see its numbers.
+
+```{r map-resilience}
+# which year do we want on the map? the latest one by default
+map_year <- max(biodiversity_region_scores$year)
+
+# the marine polygon of each region is what we draw
+region_polygons <- st_read(file.path(regions_dir, "goc_ohi_rgns.shp"), quiet = TRUE) %>%
+  filter(location == "marine") %>%
+  mutate(region_name = unname(region_labels[str_to_lower(rgn_id)])) %>%
+  select(rgn_id, region_name)
+
+# and now we add the scores of that year to the polygons
+biodiversity_map_data <- region_polygons %>%
+  left_join(
+    biodiversity_region_scores %>%
+      filter(year == map_year) %>%
+      transmute(rgn_id, programs = raw_count, programs_per_10k_km2 = round(density, 3), resilience),
+    by = "rgn_id"
+  )
+
+mapview(
+  biodiversity_map_data,
+  zcol = "resilience",
+  at = seq(0, 1, by = 0.2),
+  col.regions = hcl.colors(5, "YlGnBu", rev = TRUE),
+  layer.name = paste0("Resilience ", map_year),
+  label = biodiversity_map_data$region_name,
+  map.types = "CartoDB.Positron"
+)
+```
+
+```{r session}
+sessionInfo()
+```

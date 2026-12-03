@@ -1,0 +1,597 @@
+---
+title: 'OHI GoC: Ecological program resilience (environmental education)'
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+  chunk_output_type: console
+editor_options:
+  chunk_output_type: console
+---
+
+# Environmental education program density
+
+In this script I will turn the INEGI GMAE / CNGE state reports on environmental education programs into an ecological program resilience score for the GoC.
+
+A score of 1 means the highest density of environmental education programs per person that I observe anywhere in the GoC in any year. A score of 0 means no environmental education program happened in that year and region.
+
+Education programs are delivered to people, so I divide by population instead of area.
+
+This is a measure of government capacity (did programs reach the region, and how many for the number of people living there). It is not a measure of how much people learned, nor are any of these resiliences!!
+
+## How I build the score
+
+1. I found which programs reach the municipalities that make up each GoC region. A program that says it covers all the municipalities of its state reaches every GoC municipality of that state. A program that covers only some municipalities reaches the ones listed in the municipality table, and I keep only the listed municipalities that are in the GoC.
+2. For each region and year I count the distinct programs that reach it. If the state said it ran no programs, the count is 0.
+3. I add up the CONAPO population projection of the municipalities of each region for each year, and I divide the count by that population. This gives programs per 100,000 people.
+4. I divide each density by the maximum density across all regions and all years. The best region and year gets 1, at least for now.  We can consider a different way to rescale if we feel this is too strict. 
+
+## Things to keep in mind
+
+- A program that covers all the municipalities of a state counts once in every region of that state, so a statewide program raises the density of each of those regions.
+- Programs that say they cover some municipalities but have no rows in the municipality table cannot be placed, so they drop out. I print how many there are in the script.
+- Dividing by population favors sparsely populated regions and penalizes large cities. Region_8 and Region_6 hold large cities, so I expect them to score lower for the same number of programs.
+- Programs are self reported, and I do not weight them by funding, number of participants, or quality, mostly because we do not have information on this.
+
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+library(sf)
+library(plotly)
+library(mapview)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r paths}
+# first, the unzipped GMAE packages that i downloaded by hand to mazu
+raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
+
+# conapo population projections (municipality by sex by year)
+conapo_path <- "/home/shares/ohi/OHI_GOC/_raw_data/CONAPO_demographic_indicators/d2026/pobproy_ggrupos.csv"
+
+# the table that tells us which GoC municipalities belong to which rgn_id
+mun_path <- "/home/shares/ohi/OHI_GOC/spatial/municipality_to_rgnid/municipality_to_rgnid_update.csv"
+
+# the ohi region polygons, which i only need for the map at the end
+regions_dir <- "/home/shares/ohi/OHI_GOC/spatial/OHI_regions"
+
+# and this is where I save the results, on Mazu plus a copy for github
+output_dir <- "/home/shares/ohi/OHI_GOC/goal_prep/resilience/ecological_program_resilience/output"
+github_dir <- here::here("_resilience/ecological_resilience_gmae/output")
+```
+
+```{r constants}
+# the GMAE topic folder that we are working with, and the name I give this pillar in the output files
+topic_name <- "educacion_ambiental"
+pillar <- "educacion_ambiental"
+file_stub <- "environmental_education_resilience"
+
+# what counts as a perfect score of 1? using 1 here means the maximum density, and 0.9 would mean the 90th percentile (anything higher gets capped at 1)
+ref_quantile <- 1
+
+# we will report densities per this many people, so the numbers are easy to read
+per_people <- 100000
+
+# here are the region names, and the color that each region keeps in every plot
+region_labels <- c(
+  region_1 = "Western Upper Gulf",
+  region_2 = "Western Midriff Islands",
+  region_3 = "Western Central Gulf",
+  region_4 = "Western Southern Gulf",
+  region_5 = "Eastern Upper Gulf",
+  region_6 = "Eastern Midriff Islands",
+  region_7 = "Southern Sonora Coast",
+  region_8 = "Sinaloa Coast",
+  region_9 = "Southeastern Gulf"
+)
+
+region_colors <- c(
+  "Western Upper Gulf" = "#C03729",
+  "Western Midriff Islands" = "#E68C7C",
+  "Western Central Gulf" = "#FC8F24",
+  "Western Southern Gulf" = "#DCAA38",
+  "Eastern Upper Gulf" = "#CBD2A0",
+  "Eastern Midriff Islands" = "#98A25A",
+  "Southern Sonora Coast" = "#747428",
+  "Sinaloa Coast" = "#627391",
+  "Southeastern Gulf" = "#8D61A9",
+  "INDEX" = "#111111"
+)
+```
+
+## 1. The GoC municipalities and their regions
+
+Each row of the mapping table is one GoC municipality, with its INEGI state code (`E03`), its INEGI municipality code (`E04`), and the `rgn_id` that it belongs to.  I made the 5 digit `cvegeo` (2 digit state plus 3 digit municipality) because that is the code that the CONAPO table uses so it allows me to join them.
+
+```{r gulf-municipalities}
+gulf_municipalities <- read_csv(mun_path, show_col_types = FALSE) %>%
+  transmute(
+    cvegeo = sprintf("%02d%03d", as.integer(E03), as.integer(E04)),
+    cve_ent = sprintf("%02d", as.integer(E03)),
+    # some municipality names have a sneaky unicode space at the end, so str_squish cleans that up
+    municipio = str_squish(municipio),
+    estado = str_squish(estado),
+    rgn_id = as.character(rgn_id)
+  )
+
+# now i make sure that every municipality shows up only once
+stopifnot(!anyDuplicated(gulf_municipalities$cvegeo))
+
+# next we grab the INEGI codes of the GoC states from the mapping table
+goc_state_codes <- unique(gulf_municipalities$cve_ent)
+
+# and i look at how many GoC municipalities each state has in each region
+gulf_municipalities %>%
+  count(rgn_id, estado, name = "n_municipalities") %>%
+  arrange(rgn_id, estado)
+```
+
+## 2. Population of each region from CONAPO
+
+`pobproy_ggrupos.csv` has one row for each municipality, sex, and year, and `POB_TOTAL` is the population of that sex.
+I add the two sexes to get the municipal population, and then I add up the municipalities of each region.
+`CLAVE` is the 4 or 5 digit municipality code without leading zeros, so I pad it to 5 digits to match `cvegeo`.
+
+```{r population}
+conapo_raw <- read_csv(conapo_path, show_col_types = FALSE)
+
+# the municipal population for each year, with both sexes added together
+municipal_population <- conapo_raw %>%
+  mutate(cvegeo = str_pad(as.character(CLAVE), 5, pad = "0")) %>%
+  group_by(cvegeo, year = as.integer(ANO)) %>%
+  summarise(population = sum(POB_TOTAL), .groups = "drop")
+
+# check point: which GoC municipalities have no population rows?
+# Eldorado (Sinaloa) is a newer municipality, so i expect CONAPO to count its people inside the municipality it was split from
+# they are both in Region_8, so the regional total should still be fine
+gulf_municipalities %>%
+  filter(!cvegeo %in% municipal_population$cvegeo) %>%
+  select(cvegeo, municipio, estado, rgn_id)
+
+# then we add up the total population of each region and year
+region_population <- gulf_municipalities %>%
+  select(cvegeo, rgn_id) %>%
+  inner_join(municipal_population, by = "cvegeo") %>%
+  group_by(rgn_id, year) %>%
+  summarise(population = sum(population), .groups = "drop")
+
+# a region by year table of population
+region_population %>%
+  filter(year %in% 2019:2024) %>%
+  pivot_wider(names_from = year, values_from = population) %>%
+  arrange(as.integer(str_remove(rgn_id, "Region_")))
+```
+
+## 3. Find the yearly packages and read the tables
+
+The table called `educaamb` is the state summary with a yes or no answer.
+The table called `proeduam` is the program list, with one row for each program.
+The table called `muneduam` links programs to municipalities, and it only has rows for programs that cover some (not all) municipalities.
+
+The edition year in the folder name is one year after the reference year in the tables, so I subtract one to get the reference year.
+
+```{r find-packages}
+# first we list every unzipped folder, and pull the census name and edition out of the folder name
+education_packages <- tibble(path = list.dirs(raw_dir, full.names = TRUE, recursive = FALSE)) %>%
+  mutate(
+    folder = basename(path),
+    # i drop the macos copy suffix (like " (1)") and the prefix on the 2025 names
+    folder_clean = str_replace(folder, " \\([0-9]+\\)$", ""),
+    folder_clean = str_replace(folder_clean, "^conjunto_de_datos_", ""),
+    edition = as.integer(str_match(folder_clean, "(cnge|cngspspe)([0-9]{4})_csv$")[, 3]),
+    year = edition - 1L,
+    topic = str_replace(folder_clean, "_(cnge|cngspspe)[0-9]{4}_csv$", ""),
+    is_duplicate_name = str_detect(folder, " \\([0-9]+\\)$"),
+    data_dir = file.path(path, "conjunto_de_datos")
+  ) %>%
+  # now we keep only the topic that we want
+  filter(topic == topic_name, !is.na(edition)) %>%
+  # if an edition has both a clean folder and a " (1)" copy, we keep the clean one
+  group_by(edition) %>%
+  arrange(is_duplicate_name, folder, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(edition) %>%
+  # now we find the 3 csv files that i need inside each package
+  mutate(
+    summary_file = map_chr(data_dir, ~ list.files(.x, pattern = "^educaamb_.*\\.csv$", full.names = TRUE)[1]),
+    program_file = map_chr(data_dir, ~ list.files(.x, pattern = "^proeduam_.*\\.csv$", full.names = TRUE)[1]),
+    municipality_file = map_chr(data_dir, ~ list.files(.x, pattern = "^muneduam_.*\\.csv$", full.names = TRUE)[1])
+  )
+
+stopifnot(nrow(education_packages) > 0)
+
+education_packages %>%
+  select(folder, edition, year, summary_file, program_file, municipality_file)
+```
+
+```{r read-tables}
+# the older editions call the state column entidad_a and the municipality column ag_cve_mpi
+# ...but the 2025 edition calls them cve_ent and cve_mun
+# when we stack the editions, a year that does not have a column gets NA there, so coalesce just picks whichever one exists!
+
+# the state summary, with one row per state and year
+education_summary_raw <- education_packages %>%
+  mutate(data = map(summary_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"))
+
+# the program list, with one row per program (mpios tells us if it covers all (1) or some (2) municipalities)
+education_programs_raw <- education_packages %>%
+  mutate(data = map(program_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"))
+
+# and the municipality links, with one row per program and municipality
+education_links_raw <- education_packages %>%
+  mutate(data = map(municipality_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(
+    cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"),
+    cve_mun = str_pad(coalesce(na_if(cve_mun, ""), na_if(ag_cve_mpi, "")), 3, pad = "0"),
+    cvegeo = paste0(cve_ent, cve_mun)
+  )
+```
+
+## 4. Which programs reach which GoC regions
+
+The program list gives `mpios`: 1 means the program covers all the municipalities of its state, and 2 means it covers some of them.
+
+1. For programs that cover all municipalities, I link the program to every GoC municipality in its state.
+2. For programs that cover some municipalities, I link the program to the municipalities in the municipality table, and I keep only the ones that are GoC municipalities.
+3. I turn the municipality links into region links, and I count each program once per region, even if it reaches several municipalities of that region.
+
+```{r program-links}
+# now we keep just the GoC programs, one row each (id_prog is only unique inside an edition, so I keep the edition too)
+education_programs_goc <- education_programs_raw %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(edition, year, cve_ent, id_prog, mpios)
+
+# programs that cover all municipalities get linked to every GoC municipality in their state
+education_links_all <- education_programs_goc %>%
+  filter(mpios == "1") %>%
+  inner_join(
+    select(gulf_municipalities, cve_ent, cvegeo, rgn_id),
+    by = "cve_ent",
+    relationship = "many-to-many"
+  )
+
+# programs that cover some municipalities get linked to the ones in the link table that are in the GoC
+education_links_some <- education_programs_goc %>%
+  filter(mpios == "2") %>%
+  inner_join(
+    select(education_links_raw, edition, id_prog, cvegeo),
+    by = c("edition", "id_prog"),
+    relationship = "many-to-many"
+  ) %>%
+  inner_join(
+    select(gulf_municipalities, cvegeo, rgn_id),
+    by = "cvegeo"
+  )
+
+# finally we boil it down to one row per program and region
+education_program_region <- bind_rows(education_links_all, education_links_some) %>%
+  distinct(year, cve_ent, id_prog, rgn_id)
+```
+
+### Check point
+
+**Check point: let's look at how every GoC program was handled.**
+
+- `all municipalities` and `some municipalities` come from `mpios`.
+
+- `reaches the GoC` is TRUE when the program is linked to at least one GoC region.
+
+- A program that covers some municipalities but is not in the GoC is outside the area I score, which is fine.
+
+- A program that covers some municipalities and has no rows in the municipality table cannot be placed, so it shows up as FALSE here and drops out.
+
+```{r check-program-links}
+education_program_check <- education_programs_goc %>%
+  mutate(
+    coverage = case_when(
+      mpios == "1" ~ "all municipalities",
+      mpios == "2" ~ "some municipalities",
+      TRUE ~ "not stated"
+    )
+  ) %>%
+  left_join(
+    count(education_program_region, year, cve_ent, id_prog, name = "n_regions"),
+    by = c("year", "cve_ent", "id_prog")
+  ) %>%
+  mutate(reaches_goc = !is.na(n_regions))
+
+# first, the overall picture
+education_program_check %>%
+  count(coverage, reaches_goc)
+
+# and these are the programs that say some municipalities but have no rows in the municipality table (i expect few or none)
+education_program_check %>%
+  filter(coverage == "some municipalities", !reaches_goc) %>%
+  anti_join(education_links_raw, by = c("edition", "id_prog"))
+```
+
+## 5. Raw program count for each GoC region
+
+In the summary table, `pro_acc_ed` is the answer to "did the state run environmental education programs" (1 is yes, 2 is no, 9 is does not know, 0 is not applicable).
+
+My rules are:
+
+1. If the state listed programs, the region count is the number of distinct programs that reach the region. This is 0 when none of the listed programs reach the region.
+2. If the state listed no programs and said no or not applicable, the count is 0.
+3. If the state listed no programs and said it did not know, or left the answer blank, the count is missing and I do not score that year for that state.
+4. A region with several states (for ex, Region_9) is missing only if both of its states are missing. A missing state adds no programs.
+
+```{r state-status}
+# first we pull the yes or no answer for each GoC state and year
+education_summary_goc <- education_summary_raw %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  transmute(year, edition, cve_ent, answer = pro_acc_ed)
+
+# there should be exactly one summary row for each state and year, so i check that
+stopifnot(!anyDuplicated(education_summary_goc[c("year", "cve_ent")]))
+
+# then we count how many programs each state listed, and flag whether we know what the state did that year
+education_state_status <- education_summary_goc %>%
+  left_join(
+    count(education_programs_goc, year, cve_ent, name = "n_listed"),
+    by = c("year", "cve_ent")
+  ) %>%
+  mutate(
+    n_listed = coalesce(n_listed, 0L),
+    answer_known = answer %in% c("1", "2", "0"),
+    state_known = answer_known | n_listed > 0
+  )
+
+education_state_status %>%
+  arrange(cve_ent, year)
+```
+
+```{r region-capacity}
+# which states are in each region?
+region_states <- gulf_municipalities %>%
+  distinct(rgn_id, cve_ent)
+
+# for each region and year, do we know what at least one of its states did?
+education_region_known <- region_states %>%
+  left_join(education_state_status, by = "cve_ent", relationship = "many-to-many") %>%
+  group_by(rgn_id, year) %>%
+  summarise(any_state_known = any(state_known), .groups = "drop")
+
+# then we count the distinct programs that reach each region and year
+education_region_counts <- education_program_region %>%
+  count(rgn_id, year, name = "n_programs")
+
+education_region_capacity <- education_region_known %>%
+  left_join(education_region_counts, by = c("rgn_id", "year")) %>%
+  mutate(
+    raw_count = case_when(
+      !any_state_known ~ NA_real_,
+      TRUE ~ as.numeric(coalesce(n_programs, 0L))
+    )
+  ) %>%
+  select(rgn_id, year, raw_count)
+
+# a quick region by year table of counts, so we can see the pattern before standardizing
+education_region_capacity %>%
+  pivot_wider(names_from = year, values_from = raw_count) %>%
+  arrange(as.integer(str_remove(rgn_id, "Region_")))
+```
+
+## 6. Divide by population and rescale to 0 to 1
+
+```{r score}
+# first we turn the raw count into a density, per 100,000 people living in the region that year
+education_region_scores <- education_region_capacity %>%
+  left_join(region_population, by = c("rgn_id", "year")) %>%
+  mutate(density = raw_count / population * per_people)
+
+# every year that we score needs a population, so I check that
+stopifnot(!anyNA(education_region_scores$population))
+
+# now we find the density that earns a score of 1 (the maximum when ref_quantile is 1)
+education_ref_high <- as.numeric(
+  quantile(education_region_scores$density, probs = ref_quantile, na.rm = TRUE, names = FALSE)
+)
+
+# resilience is just the density divided by that reference, capped at 1
+# and if the reference were 0 (no programs anywhere), every value we observed would get 0
+education_region_scores <- education_region_scores %>%
+  mutate(
+    resilience = case_when(
+      is.na(density) ~ NA_real_,
+      education_ref_high > 0 ~ pmin(1, density / education_ref_high),
+      TRUE ~ 0
+    ),
+    resilience = round(resilience, 4),
+    pillar = pillar
+  )
+
+education_reference <- tibble(
+  ref_quantile = ref_quantile,
+  programs_per_100k_people_at_score_1 = education_ref_high
+)
+
+education_reference
+
+education_region_scores %>%
+  select(year, rgn_id, raw_count, population, density, resilience) %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_")))
+```
+
+```{r sensitivity}
+# just out of curiosity, how different would the reference be with the 90th percentile instead of the maximum?
+education_reference_check <- tibble(
+  reference = c("maximum", "90th percentile"),
+  programs_per_100k_people = quantile(
+    education_region_scores$density,
+    probs = c(1, 0.9),
+    na.rm = TRUE,
+    names = FALSE
+  )
+)
+
+education_reference_check
+```
+
+## 7. Save the region scores
+
+I save two files, each one to mazu and to the github folder.
+
+1. `environmental_education_resilience_rgn.csv` has only `rgn_id`, `year`, and `resilience_score`. Years with no score are left out.
+2. `environmental_education_resilience_rgn_detail.csv` has everything else for every region and year: the region name, the pillar, the program count, the population, the density (programs per 100,000 people), the density that equals a score of 1, and the score. Years with no score stay in this file as missing values, so I can see why they are missing.
+
+```{r save}
+# file 1 is just the score
+education_scores_rgn <- education_region_scores %>%
+  filter(!is.na(resilience)) %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_"))) %>%
+  transmute(rgn_id, year, resilience_score = resilience)
+
+# file 2 has all the details
+education_detail_rgn <- education_region_scores %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_"))) %>%
+  transmute(
+    rgn_id,
+    region_name = unname(region_labels[str_to_lower(rgn_id)]),
+    year,
+    pillar,
+    n_programs = raw_count,
+    population,
+    programs_per_100k_people = round(density, 4),
+    programs_per_100k_people_at_score_1 = round(education_ref_high, 4),
+    resilience_score = resilience
+  )
+
+# and a quick look at the latest year
+education_detail_rgn %>%
+  filter(year == max(year))
+
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(github_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+
+```{r write-files}
+write_csv(education_scores_rgn, file.path(output_dir, paste0(file_stub, "_rgn.csv")))
+write_csv(education_detail_rgn, file.path(output_dir, paste0(file_stub, "_rgn_detail.csv")))
+write_csv(education_scores_rgn, file.path(github_dir, paste0(file_stub, "_rgn.csv")))
+write_csv(education_detail_rgn, file.path(github_dir, paste0(file_stub, "_rgn_detail.csv")))
+
+list.files(output_dir, pattern = file_stub)
+```
+
+## 8. Plots
+
+I love making line plots with plotly, so I can hover over the points haha.  Note that the black line is the mean of the nine regions, which I call INDEX.
+
+```{r plot-data}
+# the region names go on every row, so each region keeps its own color in every plot
+education_plot_data <- education_region_scores %>%
+  filter(!is.na(density)) %>%
+  mutate(region_name = unname(region_labels[str_to_lower(rgn_id)])) %>%
+  select(year, region_name, raw_count, density, resilience)
+
+# the mean of the regions for each year, which is our INDEX line
+education_goc_mean <- education_plot_data %>%
+  group_by(year) %>%
+  summarise(density = mean(density), resilience = mean(resilience), .groups = "drop") %>%
+  mutate(region_name = "INDEX")
+
+# now we put the regions and the mean together, with the legend in the order of region_colors
+education_plot_data <- bind_rows(education_plot_data, education_goc_mean) %>%
+  mutate(region_name = factor(region_name, levels = names(region_colors))) %>%
+  arrange(region_name, year)
+```
+
+```{r plot-density}
+# first the density, before we rescale it
+plot_ly(
+  education_plot_data,
+  x = ~year,
+  y = ~density,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers"
+) %>%
+  layout(
+    title = "Environmental education programs per 100,000 people",
+    xaxis = list(title = "Reference year", dtick = 1),
+    yaxis = list(title = "Programs per 100,000 people", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+```
+
+```{r plot-resilience}
+plot_ly(
+  education_plot_data,
+  x = ~year,
+  y = ~resilience,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers"
+) %>%
+  layout(
+    title = "Environmental education ecological program resilience",
+    xaxis = list(title = "Reference year", dtick = 1),
+    yaxis = list(title = "Resilience (1 is the highest density in the GoC)", range = c(0, 1.05)),
+    legend = list(title = list(text = "Region"))
+  )
+```
+
+The map shows the resilience of one year on the marine polygon of each region. You can change `map_year` to look at a different year. Click a region to see its numbers.
+
+```{r map-resilience}
+# which year do we want on the map? the latest one by default
+map_year <- max(education_region_scores$year)
+
+# the marine polygon of each region is what we draw
+region_polygons <- st_read(file.path(regions_dir, "goc_ohi_rgns.shp"), quiet = TRUE) %>%
+  filter(location == "marine") %>%
+  mutate(region_name = unname(region_labels[str_to_lower(rgn_id)])) %>%
+  select(rgn_id, region_name)
+
+# and now we add the scores of that year to the polygons
+education_map_data <- region_polygons %>%
+  left_join(
+    education_region_scores %>%
+      filter(year == map_year) %>%
+      transmute(rgn_id, programs = raw_count, population, programs_per_100k_people = round(density, 3), resilience),
+    by = "rgn_id"
+  )
+
+mapview(
+  education_map_data,
+  zcol = "resilience",
+  at = seq(0, 1, by = 0.2),
+  col.regions = hcl.colors(5, "YlGnBu", rev = TRUE),
+  layer.name = paste0("Resilience ", map_year),
+  label = education_map_data$region_name,
+  map.types = "CartoDB.Positron"
+)
+```
+
+```{r session}
+sessionInfo()
+```

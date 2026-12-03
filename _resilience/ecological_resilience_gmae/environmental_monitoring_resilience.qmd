@@ -1,0 +1,621 @@
+---
+title: 'OHI GoC: Ecological program resilience (environmental monitoring)'
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+  chunk_output_type: console
+editor_options:
+  chunk_output_type: console
+---
+
+# Environmental monitoring theme coverage
+
+In this script I will turn the INEGI GMAE / CNGE state reports on environmental monitoring into an ecological program resilience score for the GoC.
+
+Every state should run some monitoring, so counting projects does not tell me much. Instead I ask which of the monitoring themes that matter for the GoC a state covers in a year.
+
+A score of 1 means the state covers every expected theme, and a score of 0 means it covers none. The denominator is a fixed target, not the best state that I observe, so a score does not move when another state improves.
+
+This is a measure of what the state monitors. It says nothing about how well the monitoring is done, nor are any of these resiliences!!
+
+## How I build the score
+
+1. I read every monitoring project that a GoC state listed, and I give each project a theme by searching keywords in its name and method text.
+2. I define the expected themes and their weights. Ocean themes weigh 3 times as much as the others. The weights are set in the `expected_themes` table below.
+3. A theme counts as covered if the state lists at least one project in it that year. Ten air quality projects count the same as one, which removes the effect of how a state splits or lumps its reporting.
+4. The state score is the weight of the covered themes divided by the total weight of all expected themes.
+5. Monitoring has no municipality table, so I can only score whole states. Each region takes the score of its state. Region_9 contains Nayarit (18 GoC municipalities) and Jalisco (2 GoC municipalities), so I take the mean of the two state scores weighted by the number of GoC municipalities.
+
+## Things to keep in mind
+
+- Fire projects, pesticide projects, food safety projects, and urban heat island projects are classified so I can see them, but they earn no credit.
+- Because the ocean themes carry most of the weight, a state with no ocean monitoring can score at most the weight of the three other themes divided by the total.
+- The theme of a project comes from keywords, so I check the tables at the four check points before I trust the scores.
+- If a state said it does monitoring but listed no projects, I cover 0 themes. If a state said it did not know, or left the answer blank, and listed no projects, the score for that state and year is missing.
+
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+library(sf)
+library(plotly)
+library(mapview)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+
+# i want to read the tables at the check points, so we print every row of them
+options(tibble.print_max = Inf, tibble.print_min = Inf)
+```
+
+```{r paths}
+# first, the unzipped GMAE packages that I downloaded by hand to mazu
+raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
+
+# the table that tells us which GoC municipalities belong to which rgn_id
+mun_path <- "/home/shares/ohi/OHI_GOC/spatial/municipality_to_rgnid/municipality_to_rgnid_update.csv"
+
+# the ohi region polygons, which i only need for the map at the end
+regions_dir <- "/home/shares/ohi/OHI_GOC/spatial/OHI_regions"
+
+# and this is where I save the results, on Mazu plus a copy for github
+output_dir <- "/home/shares/ohi/OHI_GOC/goal_prep/resilience/ecological_program_resilience/output"
+github_dir <- here::here("_resilience/ecological_resilience_gmae/output")
+```
+
+```{r constants}
+# the GMAE topic folder that we are working with, and the name I give this pillar in the output files
+topic_name <- "monitoreo_ambiental"
+pillar <- "monitoreo_ambiental"
+file_stub <- "environmental_monitoring_resilience"
+
+# how many times more do the ocean themes weigh than the other themes?
+ocean_weight <- 3
+
+# here are the region names, and the color that each region keeps in every plot
+region_labels <- c(
+  region_1 = "Western Upper Gulf",
+  region_2 = "Western Midriff Islands",
+  region_3 = "Western Central Gulf",
+  region_4 = "Western Southern Gulf",
+  region_5 = "Eastern Upper Gulf",
+  region_6 = "Eastern Midriff Islands",
+  region_7 = "Southern Sonora Coast",
+  region_8 = "Sinaloa Coast",
+  region_9 = "Southeastern Gulf"
+)
+
+region_colors <- c(
+  "Western Upper Gulf" = "#C03729",
+  "Western Midriff Islands" = "#E68C7C",
+  "Western Central Gulf" = "#FC8F24",
+  "Western Southern Gulf" = "#DCAA38",
+  "Eastern Upper Gulf" = "#CBD2A0",
+  "Eastern Midriff Islands" = "#98A25A",
+  "Southern Sonora Coast" = "#747428",
+  "Sinaloa Coast" = "#627391",
+  "Southeastern Gulf" = "#8D61A9",
+  "INDEX" = "#111111"
+)
+
+# these are the themes that we expect a GoC state to monitor, and how much each one is worth. I made these up based on looking at the program names themselves, which you can find in `/_resilience/ecological_resilience_gmae/explore`.  
+# the "shellfish and harmful algae" theme puts bivalve sanitation and red tide together, because the states run them together it seems
+expected_themes <- tribble(
+  ~theme,                        ~is_ocean,
+  "air quality",                 FALSE,
+  "drinking water quality",      FALSE,
+  "wildlife and ecosystems",     FALSE,
+  "beaches and seawater",        TRUE,
+  "shellfish and harmful algae", TRUE
+) %>%
+  mutate(weight = if_else(is_ocean, ocean_weight, 1))
+
+# and the total weight that a state earns if it covers every expected theme
+total_weight <- sum(expected_themes$weight)
+
+expected_themes
+
+total_weight
+```
+
+## 1. The GoC municipalities, states, and regions
+
+Each row of the mapping table is one GoC municipality, with its INEGI state code (`E03`) and the `rgn_id` that it belongs to.  I use it to know which states to read, and to weight the states inside each region.
+
+```{r gulf-municipalities}
+gulf_municipalities <- read_csv(mun_path, show_col_types = FALSE) %>%
+  transmute(
+    cve_ent = sprintf("%02d", as.integer(E03)),
+    municipio = str_squish(municipio),
+    estado = str_squish(estado),
+    rgn_id = as.character(rgn_id)
+  )
+
+# next we grab the INEGI codes of the GoC states from the mapping table
+goc_state_codes <- unique(gulf_municipalities$cve_ent)
+
+# a little lookup for the name of each state
+goc_states <- gulf_municipalities %>%
+  distinct(cve_ent, estado)
+
+# how many GoC municipalities does each state have in each region? that also gives the weight of each state in its region
+region_state_weights <- gulf_municipalities %>%
+  count(rgn_id, cve_ent, estado, name = "n_municipalities") %>%
+  group_by(rgn_id) %>%
+  mutate(weight_in_region = n_municipalities / sum(n_municipalities)) %>%
+  ungroup() %>%
+  arrange(as.integer(str_remove(rgn_id, "Region_")), estado)
+
+region_state_weights
+```
+
+## 2. Find the yearly packages and read the tables
+
+The table called `moniambi` is the state summary with a yes or no answer and no count.
+The table called `promonam` is the project list, with one row for each monitoring project.
+
+The edition year in the folder name is one year after the reference year in the tables, so I subtract one to get the reference year.
+
+```{r find-packages}
+# first we list every unzipped folder, and pull the census name and edition out of the folder name
+monitoring_packages <- tibble(path = list.dirs(raw_dir, full.names = TRUE, recursive = FALSE)) %>%
+  mutate(
+    folder = basename(path),
+    # i drop the macos copy suffix (like " (1)") and the prefix on the 2025 names
+    folder_clean = str_replace(folder, " \\([0-9]+\\)$", ""),
+    folder_clean = str_replace(folder_clean, "^conjunto_de_datos_", ""),
+    edition = as.integer(str_match(folder_clean, "(cnge|cngspspe)([0-9]{4})_csv$")[, 3]),
+    year = edition - 1L,
+    topic = str_replace(folder_clean, "_(cnge|cngspspe)[0-9]{4}_csv$", ""),
+    is_duplicate_name = str_detect(folder, " \\([0-9]+\\)$"),
+    data_dir = file.path(path, "conjunto_de_datos")
+  ) %>%
+  # now we keep only the topic that we want
+  filter(topic == topic_name, !is.na(edition)) %>%
+  # if an edition has both a clean folder and a " (1)" copy, we keep the clean one
+  group_by(edition) %>%
+  arrange(is_duplicate_name, folder, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(edition) %>%
+  # now we find the 2 csv files that i need inside each package
+  mutate(
+    summary_file = map_chr(data_dir, ~ list.files(.x, pattern = "^moniambi_.*\\.csv$", full.names = TRUE)[1]),
+    project_file = map_chr(data_dir, ~ list.files(.x, pattern = "^promonam_.*\\.csv$", full.names = TRUE)[1])
+  )
+
+stopifnot(nrow(monitoring_packages) > 0)
+
+monitoring_packages %>%
+  select(folder, edition, year, summary_file, project_file)
+```
+
+```{r read-tables}
+# the older editions call the state column entidad_a, and the 2025 edition calls it cve_ent
+# when we stack the editions, a year that does not have a column gets NA there, so coalesce just picks whichever one exists!
+
+# the state summary, with one row per state and year
+monitoring_summary_raw <- monitoring_packages %>%
+  mutate(data = map(summary_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"))
+
+# the project list, with one row per monitoring project, plus a name and a short method description
+monitoring_projects_raw <- monitoring_packages %>%
+  mutate(data = map(project_file, ~ read_csv(.x, col_types = cols(.default = "c"), show_col_types = FALSE))) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  mutate(cve_ent = str_pad(coalesce(na_if(cve_ent, ""), na_if(entidad_a, "")), 2, pad = "0"))
+```
+
+## 3. Give every GoC project a theme
+
+I join the project name and the method text, make them lowercase, and turn accented letters into plain letters (for example the i with an accent becomes i), so the keyword search works the same in every year.
+The rules run from top to bottom, and the first rule that matches decides the theme.
+The order matters, so here is why it is set this way:
+
+1. Shellfish and harmful algae comes first, because the beach projects also say "agua de mar" and I want red tide and bivalve projects to stay separate from them.
+2. Beaches and seawater comes next and catches beach projects and any other seawater project.
+3. Food safety comes before drinking water, because the food safety project mentions "consumo humano" (human consumption) in its method text, and that phrase would otherwise send it to drinking water.
+4. Anything that matches no rule is called `other`, and I print those at the first check point.
+
+```{r assign-themes}
+monitoring_projects_goc <- monitoring_projects_raw %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  left_join(goc_states, by = "cve_ent") %>%
+  mutate(
+    # stri_trans_general turns accented letters into plain ones, and then we lowercase everything
+    project_text = str_to_lower(paste(
+      stringi::stri_trans_general(coalesce(nom_proy, ""), "Latin-ASCII"),
+      stringi::stri_trans_general(coalesce(desc_metod, ""), "Latin-ASCII")
+    )),
+    theme = case_when(
+      str_detect(project_text, "marea roja|fitoplancton|toxinas marinas|moluscos|bivalvo") ~ "shellfish and harmful algae",
+      str_detect(project_text, "playa|uso recreativo|contacto primario|enterococ|agua de mar") ~ "beaches and seawater",
+      str_detect(project_text, "inocuidad") ~ "food safety",
+      str_detect(project_text, "plaguicid") ~ "pesticides",
+      str_detect(project_text, "calidad del aire|calidad de aire|atmosfer|contaminacion del aire|emisiones|particulas|ozono|cedula de operacion anual|contaminacion para la proteccion") ~ "air quality",
+      str_detect(project_text, "incendio|manejo del fuego|puntos de calor") ~ "fire",
+      str_detect(project_text, "isla de calor|islas de calor") ~ "urban heat islands",
+      str_detect(project_text, "cloro residual|agua potable|consumo humano|agua de calidad|calidad fisico|calidad microbiologica|fuentes de abastecimiento|desinfeccion") ~ "drinking water quality",
+      str_detect(project_text, "aguila|ecosistema|alta montan|fauna|flora|biodiversidad|vida silvestre|especies") ~ "wildlife and ecosystems",
+      TRUE ~ "other"
+    ),
+    # the expected themes earn credit, and the rest do not
+    earns_credit = theme %in% expected_themes$theme
+  )
+
+# how many project rows landed in each theme?
+monitoring_projects_goc %>%
+  count(theme, earns_credit, sort = TRUE)
+```
+
+### Check point 1: the `other` table
+
+**Check point: let's look at the GoC projects that no rule matched.**
+
+- If this table is empty, every project found a theme.
+
+- If it has rows, I read the names and decide whether a keyword needs to be added to one of the rules above.
+
+```{r check-other}
+monitoring_projects_other <- monitoring_projects_goc %>%
+  filter(theme == "other") %>%
+  distinct(estado, nom_proy, desc_metod) %>%
+  arrange(estado, nom_proy)
+
+monitoring_projects_other
+```
+
+### Check point 2: distinct project names under each theme
+
+**Check point: let's look at the distinct project names under each theme, with the states that reported them.**
+
+- I read down each theme to make sure the names really belong there, in particular the five expected themes.
+
+- The themes without credit (food safety, pesticides, fire, urban heat islands) are listed last, so I can see what I am leaving out.
+
+```{r check-names}
+monitoring_theme_names <- monitoring_projects_goc %>%
+  filter(theme != "other") %>%
+  group_by(theme, nom_proy) %>%
+  summarise(
+    states = paste(sort(unique(estado)), collapse = ", "),
+    first_year = min(year),
+    last_year = max(year),
+    .groups = "drop"
+  ) %>%
+  mutate(earns_credit = theme %in% expected_themes$theme) %>%
+  arrange(desc(earns_credit), theme, nom_proy)
+
+monitoring_theme_names
+```
+
+## 4. Which themes does each state cover each year
+
+In the summary table, `monit_ambi` is the answer to "did the state do environmental monitoring" (1 is yes, 2 is no, 9 is does not know, 0 is not applicable).
+
+My rules are:
+
+1. If the state listed projects, I know what it did that year, and a theme is covered when at least one listed project falls in it.
+2. If the state listed no projects and said yes, no, or not applicable, I know what it did, and every theme is 0 (not covered).
+3. If the state listed no projects and said it did not know, or left the answer blank, the themes are missing and I do not score that year for that state.
+
+```{r state-status}
+# first we pull the yes or no answer for each GoC state and year
+monitoring_summary_goc <- monitoring_summary_raw %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  transmute(year, edition, cve_ent, answer = monit_ambi)
+
+# there should be exactly one summary row for each state and year, so i check that
+stopifnot(!anyDuplicated(monitoring_summary_goc[c("year", "cve_ent")]))
+
+# then we count how many projects each state listed, and flag whether we know what the state did that year
+monitoring_state_status <- monitoring_summary_goc %>%
+  left_join(goc_states, by = "cve_ent") %>%
+  left_join(
+    count(monitoring_projects_goc, year, cve_ent, name = "n_projects"),
+    by = c("year", "cve_ent")
+  ) %>%
+  mutate(
+    n_projects = coalesce(n_projects, 0L),
+    answer_known = answer %in% c("1", "2", "0"),
+    state_known = answer_known | n_projects > 0
+  )
+
+monitoring_state_status %>%
+  arrange(cve_ent, year)
+```
+
+```{r theme-coverage}
+# which credit themes did each state list at least one project for, in each year?
+monitoring_theme_listed <- monitoring_projects_goc %>%
+  filter(earns_credit) %>%
+  distinct(year, cve_ent, theme) %>%
+  mutate(has_project = TRUE)
+
+# now we make one row for each state, year, and expected theme
+# covered is 1 if the state listed a project in the theme, 0 if not, and missing if we do not know what the state did
+monitoring_state_theme <- monitoring_state_status %>%
+  cross_join(expected_themes) %>%
+  left_join(monitoring_theme_listed, by = c("year", "cve_ent", "theme")) %>%
+  mutate(
+    covered = case_when(
+      !state_known ~ NA_real_,
+      has_project %in% TRUE ~ 1,
+      TRUE ~ 0
+    )
+  ) %>%
+  select(year, edition, cve_ent, estado, theme, weight, covered)
+```
+
+### Check point 3: the state by year coverage matrix
+
+**Check point: let's look at the state by year coverage matrix.**
+
+- Each row is a state and year, and each column is an expected theme.
+
+- 1 means the state listed at least one project in that theme that year, 0 means it did not, and NA means I do not know what the state did.
+
+- I read across the rows to see which states cover which themes, and how that changes over time.
+
+```{r check-matrix}
+monitoring_coverage_matrix <- monitoring_state_theme %>%
+  select(estado, year, theme, covered) %>%
+  pivot_wider(names_from = theme, values_from = covered) %>%
+  arrange(estado, year)
+
+monitoring_coverage_matrix
+```
+
+## 5. State scores
+
+The state score is the weight of the covered themes divided by the total weight. If I do not know what the state did, the score stays missing.
+
+```{r state-scores}
+monitoring_state_scores <- monitoring_state_theme %>%
+  group_by(year, edition, cve_ent, estado) %>%
+  summarise(
+    n_themes_covered = if_else(all(is.na(covered)), NA_real_, sum(covered, na.rm = TRUE)),
+    covered_weight = if_else(all(is.na(covered)), NA_real_, sum(weight * covered, na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  mutate(coverage_score = covered_weight / total_weight) %>%
+  arrange(estado, year)
+```
+
+### Check point 4: the state scores
+
+**Check point: let's look at the state scores before they go to the regions.**
+
+- A state that covers only the three themes with weight 1 should score 3 divided by the total weight, and a state that covers only the two ocean themes should score 6 divided by the total weight.
+
+```{r check-state-scores}
+# a state by year table of scores
+monitoring_state_scores %>%
+  select(estado, year, coverage_score) %>%
+  mutate(coverage_score = round(coverage_score, 3)) %>%
+  pivot_wider(names_from = year, values_from = coverage_score) %>%
+  arrange(estado)
+
+# and the full table, with the number of themes and the covered weight
+monitoring_state_scores
+```
+
+## 6. Give the scores to the GoC regions
+
+A region that sits inside one state takes the score of that state.
+Region_9 has Nayarit and Jalisco, so I take the mean of their scores weighted by the number of GoC municipalities (`weight_in_region` above).
+If one of the two states is missing in a year, I use the other one alone.
+If every state in a region is missing, the region is missing.
+
+```{r to-rgn}
+monitoring_region_scores <- region_state_weights %>%
+  left_join(
+    select(monitoring_state_scores, year, cve_ent, covered_weight),
+    by = "cve_ent",
+    relationship = "many-to-many"
+  ) %>%
+  group_by(rgn_id, year) %>%
+  summarise(
+    # weighted.mean gives NaN if every value is missing, so we turn that back into NA
+    covered_weight = weighted.mean(covered_weight, w = n_municipalities, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    covered_weight = if_else(is.nan(covered_weight), NA_real_, covered_weight),
+    resilience = round(covered_weight / total_weight, 4),
+    pillar = pillar
+  ) %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_")))
+
+# a region by year table of scores
+monitoring_region_scores %>%
+  select(rgn_id, year, resilience) %>%
+  pivot_wider(names_from = year, values_from = resilience) %>%
+  arrange(as.integer(str_remove(rgn_id, "Region_")))
+```
+
+## 7. Save the region scores
+
+I save two files, each one to mazu and to the github folder.
+
+1. `environmental_monitoring_resilience_rgn.csv` has only `rgn_id`, `year`, and `resilience_score`. Years with no score are left out.
+2. `environmental_monitoring_resilience_rgn_detail.csv` has everything else for every region and year: the region name, the pillar, the covered weight (points out of the total weight), the total weight, and the score. Years with no score stay in this file as missing values, so I can see why they are missing.
+
+```{r save}
+# file 1 is just the score
+monitoring_scores_rgn <- monitoring_region_scores %>%
+  filter(!is.na(resilience)) %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_"))) %>%
+  transmute(rgn_id, year, resilience_score = resilience)
+
+# file 2 has all the details
+monitoring_detail_rgn <- monitoring_region_scores %>%
+  arrange(year, as.integer(str_remove(rgn_id, "Region_"))) %>%
+  transmute(
+    rgn_id,
+    region_name = unname(region_labels[str_to_lower(rgn_id)]),
+    year,
+    pillar,
+    covered_weight = round(covered_weight, 4),
+    total_weight,
+    resilience_score = resilience
+  )
+
+# and a quick look at the latest year
+monitoring_detail_rgn %>%
+  filter(year == max(year))
+
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(github_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+
+```{r write-files}
+write_csv(monitoring_scores_rgn, file.path(output_dir, paste0(file_stub, "_rgn.csv")))
+write_csv(monitoring_detail_rgn, file.path(output_dir, paste0(file_stub, "_rgn_detail.csv")))
+write_csv(monitoring_scores_rgn, file.path(github_dir, paste0(file_stub, "_rgn.csv")))
+write_csv(monitoring_detail_rgn, file.path(github_dir, paste0(file_stub, "_rgn_detail.csv")))
+
+list.files(output_dir, pattern = file_stub)
+```
+
+## 8. Plots
+
+I love making plots with plotly, so I can hover over them haha.
+
+The heatmap shows which expected themes each state covers in each year.
+Green means the state listed at least one project in the theme, red means it did not, and grey means I do not know what the state did that year.
+It is a state plot, so it does not use the region colors.
+
+```{r plot-coverage}
+# one row for each state and theme (states in alphabetical order, themes in the order of expected_themes), and one column for each year
+monitoring_heatmap_wide <- monitoring_state_theme %>%
+  mutate(row_label = paste0(estado, ": ", theme)) %>%
+  arrange(estado, match(theme, expected_themes$theme), year) %>%
+  select(row_label, year, covered) %>%
+  pivot_wider(names_from = year, values_from = covered)
+
+# plotly wants the values as a matrix, and it draws the first row at the bottom, so we reverse the rows to keep the first state at the top
+monitoring_heatmap_matrix <- monitoring_heatmap_wide %>%
+  select(-row_label) %>%
+  as.matrix()
+
+monitoring_heatmap_matrix <- monitoring_heatmap_matrix[nrow(monitoring_heatmap_matrix):1, ]
+monitoring_heatmap_rows <- rev(monitoring_heatmap_wide$row_label)
+
+plot_ly(
+  x = colnames(monitoring_heatmap_matrix),
+  y = monitoring_heatmap_rows,
+  z = monitoring_heatmap_matrix,
+  hovertemplate = "%{y}<br>Year %{x}<br>Covered: %{z}<extra></extra>",
+  type = "heatmap",
+  zmin = 0,
+  zmax = 1,
+  colorscale = list(c(0, "#e76f51"), c(1, "#2a9d8f")),
+  xgap = 3,
+  ygap = 3,
+  showscale = FALSE
+) %>%
+  layout(
+    title = "Expected monitoring themes covered by each state",
+    xaxis = list(title = "Reference year", type = "category"),
+    yaxis = list(
+      title = "",
+      type = "category",
+      categoryorder = "array",
+      categoryarray = monitoring_heatmap_rows
+    ),
+    margin = list(l = 250),
+    plot_bgcolor = "#d9d9d9"
+  )
+```
+
+The line plot shows the region scores. Note that the black line is the mean of the nine regions, which I call INDEX.
+
+```{r plot-resilience}
+# the region names go on every row, so each region keeps its own color
+monitoring_plot_data <- monitoring_region_scores %>%
+  filter(!is.na(resilience)) %>%
+  mutate(region_name = unname(region_labels[str_to_lower(rgn_id)])) %>%
+  select(year, region_name, covered_weight, resilience)
+
+# the mean of the regions for each year, which is our INDEX line
+monitoring_goc_mean <- monitoring_plot_data %>%
+  group_by(year) %>%
+  summarise(covered_weight = mean(covered_weight), resilience = mean(resilience), .groups = "drop") %>%
+  mutate(region_name = "INDEX")
+
+# now we put the regions and the mean together, with the legend in the order of region_colors
+monitoring_plot_data <- bind_rows(monitoring_plot_data, monitoring_goc_mean) %>%
+  mutate(region_name = factor(region_name, levels = names(region_colors))) %>%
+  arrange(region_name, year)
+
+plot_ly(
+  monitoring_plot_data,
+  x = ~year,
+  y = ~resilience,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers"
+) %>%
+  layout(
+    title = "Environmental monitoring ecological program resilience",
+    xaxis = list(title = "Reference year", dtick = 1),
+    yaxis = list(title = "Resilience (1 is every expected theme covered)", range = c(0, 1.05)),
+    legend = list(title = list(text = "Region"))
+  )
+```
+
+The map shows the resilience of one year on the marine polygon of each region. You can change `map_year` to look at a different year. Click a region to see its numbers.
+
+```{r map-resilience}
+# which year do we want on the map? the latest one by default
+map_year <- max(monitoring_region_scores$year)
+
+# the marine polygon of each region is what we draw
+region_polygons <- st_read(file.path(regions_dir, "goc_ohi_rgns.shp"), quiet = TRUE) %>%
+  filter(location == "marine") %>%
+  mutate(region_name = unname(region_labels[str_to_lower(rgn_id)])) %>%
+  select(rgn_id, region_name)
+
+# and now we add the scores of that year to the polygons
+monitoring_map_data <- region_polygons %>%
+  left_join(
+    monitoring_region_scores %>%
+      filter(year == map_year) %>%
+      transmute(rgn_id, covered_weight = round(covered_weight, 2), resilience),
+    by = "rgn_id"
+  )
+
+mapview(
+  monitoring_map_data,
+  zcol = "resilience",
+  at = seq(0, 1, by = 0.2),
+  col.regions = hcl.colors(5, "YlGnBu", rev = TRUE),
+  layer.name = paste0("Resilience ", map_year),
+  label = monitoring_map_data$region_name,
+  map.types = "CartoDB.Positron"
+)
+```
+
+```{r session}
+sessionInfo()
+```
