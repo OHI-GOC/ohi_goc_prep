@@ -1,0 +1,750 @@
+---
+title: 'OHI GoC: Explore GMAE (Environmental monitoring)'
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+  chunk_output_type: console
+editor_options:
+  chunk_output_type: console
+---
+
+# Explore GMAE: Environmental monitoring
+
+## What this topic is (in plain language)
+
+Each yearly package answers, for every Mexican state:
+
+1. Did the state government carry out environmental monitoring that year?  
+2. If yes, which monitoring projects or programs did it run?  
+3. How did each project work (a short method description)?
+
+There are **two tables** in each package, and **no count** in the state summary (the number of projects has to be counted from the project list):
+
+| Table stem | English name | What one row is |
+|---|---|---|
+| `moniambi` | State summary | One state, one year: yes/no for environmental monitoring |
+| `promonam` | Monitoring projects | One monitoring project or program reported by a state (name + method) |
+
+Codes like `1 / 2 / 9` are catalog answers (**yes / no / does not know**).
+
+Raw data path on Mazu:
+
+`/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data`
+
+*Outline of the script:*
+
+1. Find the yearly packages.  
+2. Read the dictionary and catalogs, and put them in English.  
+3. Look at the GoC state summary (yes/no).  
+4. Look at the GoC project list and count projects per state and year.  
+5. Assign custom themes from project names and methods, and plot theme change over time.  
+6. Make a quick 0 to 1 resilience peek, then write notes for a later rescale decision.
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+library(plotly)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r paths}
+# mazu path for the manually downloaded unzipped packages
+raw_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
+
+```
+
+```{r goc-constants}
+goc_state_codes <- c("02", "03", "26", "25", "18", "14")
+
+goc_state_names <- c(
+  "02" = "Baja California",
+  "03" = "Baja California Sur",
+  "26" = "Sonora",
+  "25" = "Sinaloa",
+  "18" = "Nayarit",
+  "14" = "Jalisco"
+)
+```
+
+```{r helpers}
+# try utf-8 first, then latin1, because some packages still use latin1
+read_csv_flexible <- function(path, ...) {
+  out <- tryCatch(
+    read_csv(path, show_col_types = FALSE, progress = FALSE, ...),
+    error = function(e) NULL
+  )
+  if (!is.null(out)) return(out)
+  read_csv(
+    path,
+    locale = locale(encoding = "Latin1"),
+    show_col_types = FALSE,
+    progress = FALSE,
+    ...
+  )
+}
+
+# pad state codes to two digits so "2" and "02" match
+pad2 <- function(x) str_pad(as.character(x), 2, pad = "0")
+
+# turn common inegi missing codes into na before converting to numeric
+as_num_clean <- function(x) {
+  x <- as.character(x)
+  x <- na_if(x, "")
+  x <- na_if(x, "NA")
+  x <- na_if(x, "ND")
+  x <- na_if(x, "NSS")
+  x <- na_if(x, "NULL")
+  suppressWarnings(as.numeric(x))
+}
+```
+
+## 1. Find the yearly environmental monitoring packages
+
+```{r find-packages}
+# list every unzipped folder under the raw directory
+folder_paths <- list.dirs(raw_dir, full.names = TRUE, recursive = FALSE)
+
+# keep only environmental monitoring packages, parse census name + edition + reference year
+monitoring_packages <- tibble(path = folder_paths, folder = basename(folder_paths)) %>%
+  mutate(
+    # drop macos duplicate suffixes like " (1)"
+    folder_clean = str_replace(folder, " \\([0-9]+\\)$", ""),
+    folder_clean = str_replace(folder_clean, "^conjunto_de_datos_", ""),
+    census = str_extract(folder_clean, "(cnge|cngspspe)"),
+    edition = as.integer(str_match(folder_clean, "(cnge|cngspspe)([0-9]{4})_csv$")[, 3]),
+    # edition year is usually one year after the reference year in the tables
+    year = edition - 1L,
+    topic_slug = str_replace(folder_clean, "_(cnge|cngspspe)[0-9]{4}_csv$", ""),
+    is_duplicate_name = str_detect(folder, " \\([0-9]+\\)$"),
+    data_dir = file.path(path, "conjunto_de_datos"),
+    dict_dir = file.path(path, "diccionario_de_datos"),
+    catalog_dir = file.path(path, "catalogos")
+  ) %>%
+  filter(!is.na(edition), str_detect(topic_slug, "^monitoreo_ambiental$")) %>%
+  # if both a clean folder and a " (1)" copy exist, keep the clean one
+  group_by(edition) %>%
+  arrange(is_duplicate_name, folder, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(edition)
+
+stopifnot(nrow(monitoring_packages) > 0)
+
+# table of which census years i have for environmental monitoring
+monitoring_census_years_table <- monitoring_packages %>%
+  select(folder, topic_slug, census, edition, year)
+
+monitoring_census_years_table
+
+# hm... the census for 2020 was the CNGSPSPE = Censo Nacional de Gobierno, Seguridad Pública y Sistema Penitenciario Estatales
+# but all subsequent years had CNGE = Censo Nacional de Gobiernos Estatales, which is a third of the CNGSPSPE, the environment part
+```
+
+Notes from that table:
+
+- 2020 still uses the older census name `cngspspe`.  
+- From 2021 onward the packages are labeled `cnge`.  
+- `year` is the reference year inside the tables (edition minus 1).
+
+## 2. What do the columns mean? (dictionary + catalogs)
+
+I use the **latest edition** dictionary and catalogs, then put the Spanish labels into short English names so the rest of the script is readable.
+
+```{r latest-package}
+# use the newest package as the source of truth for dictionaries and catalogs
+latest_monitoring_package <- monitoring_packages %>%
+  slice_max(edition, n = 1, with_ties = FALSE)
+
+latest_monitoring_package
+```
+
+```{r read-dictionaries}
+# read every dictionary csv in the latest package
+latest_dict_files <- list.files(
+  latest_monitoring_package$dict_dir,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+monitoring_dictionary_table <- map_dfr(latest_dict_files, function(f) {
+  read_csv_flexible(f) %>%
+    rename_with(~ tolower(str_replace(.x, "^\ufeff", ""))) %>%
+    mutate(
+      dictionary_file = basename(f),
+      table_stem = str_match(
+        basename(f),
+        "^diccionario_de_datos_(.*)_(cnge|cngspspe)[0-9]{4}\\.csv$"
+      )[, 2]
+    )
+}) %>%
+  select(table_stem, any_of(c("columna", "descripcion", "codigo_valido")))
+
+# official spanish dictionary: what each column is supposed to mean
+monitoring_dictionary_table
+```
+
+```{r english-column-guide}
+# my own short english guide, so i do not have to keep re-reading the spanish dictionary
+monitoring_column_guide <- tribble(
+  ~table_stem, ~column, ~english_name, ~how_to_read_it,
+  "moniambi", "entidad_a / cve_ent", "state code", "inegi state id (02 = baja california, etc.)",
+  "moniambi", "monit_ambi", "did environmental monitoring?", "1 = yes, 2 = no, 9 = does not know, 0 = not applicable",
+  "promonam", "id_promon / id_p21_1", "project id", "row id of the project (the column name changed in 2022)",
+  "promonam", "nom_proy", "project name", "name of the monitoring project or program",
+  "promonam", "desc_metod", "method description", "short description of the project or the method used"
+)
+
+monitoring_column_guide
+```
+
+```{r catalog-labels}
+# english labels for the main coded fields i will reuse below
+yes_no_labels <- c(
+  "0" = "not applicable",
+  "1" = "yes",
+  "2" = "no",
+  "9" = "does not know"
+)
+
+# tidy english guide of the answer codes
+monitoring_answer_guide <- tibble(
+  monit_ambi = names(yes_no_labels),
+  english_answer = unname(yes_no_labels)
+)
+
+monitoring_answer_guide
+```
+
+```{r read-catalogs}
+# also keep the official catalogs as objects, in case i want to check a code later
+latest_catalog_files <- list.files(
+  latest_monitoring_package$catalog_dir,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+monitoring_catalogs <- set_names(
+  map(latest_catalog_files, read_csv_flexible),
+  basename(latest_catalog_files)
+)
+
+# peek one by one only if i need to; names() is enough for now
+names(monitoring_catalogs)
+
+# example: yes/no codes for "did the state do environmental monitoring?"
+monitoring_monit_ambi_catalog_name <- names(monitoring_catalogs)[
+  str_detect(names(monitoring_catalogs), "monit_ambi")
+][[1]]
+
+monitoring_monit_ambi_catalog <- monitoring_catalogs[[monitoring_monit_ambi_catalog_name]]
+
+monitoring_monit_ambi_catalog
+```
+
+## 3. State summary for GoC (`moniambi`)
+
+This is the simplest table: **one row per state per year**, with a yes/no answer only.
+
+```{r read-state-summary}
+# find the moniambi csv inside each yearly package
+monitoring_summary_files <- monitoring_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^moniambi_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+# stack all years into one raw table
+monitoring_summary_raw <- monitoring_summary_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+# older years use entidad_a; 2025 uses cve_ent, and some columns were renamed over time
+needed_cols <- c("cve_ent", "entidad_a", "monit_ambi")
+for (col in needed_cols) {
+  if (!col %in% names(monitoring_summary_raw)) {
+    monitoring_summary_raw[[col]] <- NA_character_
+  }
+}
+
+# decode the yes/no field into a readable column
+monitoring_state_summary_all <- monitoring_summary_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    did_monitoring_code = as.character(monit_ambi),
+    did_monitoring = recode(did_monitoring_code, !!!yes_no_labels, .default = did_monitoring_code)
+  )
+
+# keep only the six GoC states
+monitoring_goc_state_summary <- monitoring_state_summary_all %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(year, edition, cve_ent, estado, did_monitoring_code, did_monitoring) %>%
+  arrange(year, cve_ent)
+
+monitoring_goc_state_summary
+```
+
+How to read that table:
+
+- `did_monitoring = yes` means the state said it carried out environmental monitoring that year.  
+- There is **no count** here, so the project list below is the only way to get a size.
+
+```{r plot-goc-yesno}
+# stacked bars: how many GoC states said yes / no / other each year
+monitoring_goc_yesno_table <- monitoring_goc_state_summary %>%
+  count(year, did_monitoring, name = "n_states")
+
+monitoring_goc_yesno_table
+
+monitoring_goc_yesno_plot <- monitoring_goc_yesno_table %>%
+  ggplot(aes(x = year, y = n_states, fill = did_monitoring)) +
+  geom_col(position = "stack") +
+  labs(
+    title = "how many GoC states said yes / no each year",
+    x = "reference year",
+    y = "n states",
+    fill = "did monitoring?"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "yes" = "#2ca25f",
+      "no" = "#de2d26",
+      "does not know" = "#969696",
+      "not applicable" = "#cccccc"
+    ),
+    breaks = c("yes", "no", "does not know", "not applicable")
+  ) +
+  theme_minimal()
+
+ggplotly(monitoring_goc_yesno_plot)
+```
+
+## 4. Monitoring projects for GoC (`promonam`)
+
+This table is where I can see **what is actually monitored** (air quality networks, bathing water, food safety, and so on) and how.
+
+```{r read-projects}
+# find the promonam csv inside each yearly package
+monitoring_projects_files <- monitoring_packages %>%
+  mutate(
+    table_file = map_chr(
+      data_dir,
+      ~ {
+        hits <- list.files(.x, pattern = "^promonam_.*\\.csv$")
+        if (length(hits) == 0) NA_character_ else hits[[1]]
+      }
+    )
+  ) %>%
+  filter(!is.na(table_file))
+
+# stack all years into one raw table
+monitoring_projects_raw <- monitoring_projects_files %>%
+  mutate(
+    data = map2(
+      data_dir,
+      table_file,
+      ~ read_csv_flexible(file.path(.x, .y), col_types = cols(.default = "c"))
+    )
+  ) %>%
+  select(edition, year, data) %>%
+  unnest(data) %>%
+  rename_with(~ str_replace(.x, "^\ufeff", ""))
+
+# older years use entidad_a; 2025 uses cve_ent, and some columns were renamed over time
+needed_cols <- c("cve_ent", "entidad_a", "id_promon", "id_p21_1", "nom_proy", "desc_metod")
+for (col in needed_cols) {
+  if (!col %in% names(monitoring_projects_raw)) {
+    monitoring_projects_raw[[col]] <- NA_character_
+  }
+}
+
+# keep GoC only and give the columns readable names
+monitoring_goc_projects <- monitoring_projects_raw %>%
+  mutate(
+    cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+    estado = unname(goc_state_names[cve_ent]),
+    # the project id column was renamed in 2022
+    project_id = coalesce(na_if(id_promon, ""), na_if(id_p21_1, ""))
+  ) %>%
+  filter(cve_ent %in% goc_state_codes) %>%
+  select(
+    year, edition, project_id, cve_ent, estado,
+    project_name = nom_proy,
+    method_description = desc_metod
+  ) %>%
+  arrange(year, estado, project_name)
+
+monitoring_goc_projects
+```
+
+```{r project-counts-by-state-year}
+# how many projects each GoC state listed each year
+monitoring_goc_project_counts <- monitoring_goc_projects %>%
+  count(year, estado, name = "n_projects")
+
+monitoring_goc_project_counts
+
+# put the yes/no answer and the project count side by side; no project rows means 0 projects
+monitoring_goc_state_year <- monitoring_goc_state_summary %>%
+  left_join(monitoring_goc_project_counts, by = c("year", "estado")) %>%
+  mutate(n_projects = coalesce(n_projects, 0L))
+
+monitoring_goc_state_year
+```
+
+```{r peek-project-names}
+# how many project rows in total, and how many unique names; repeats can mean the same project was reported in several years
+monitoring_goc_project_name_counts <- tibble(
+  n_project_rows = nrow(monitoring_goc_projects),
+  n_unique_names = n_distinct(monitoring_goc_projects$project_name)
+)
+
+monitoring_goc_project_name_counts
+
+# look at the actual project names in the latest year
+latest_monitoring_year <- max(monitoring_goc_projects$year, na.rm = TRUE)
+
+monitoring_goc_projects_latest <- monitoring_goc_projects %>%
+  filter(year == latest_monitoring_year) %>%
+  select(estado, project_name, method_description)
+
+monitoring_goc_projects_latest
+```
+
+```{r plot-project-counts}
+# line plot: how many monitoring projects each GoC state listed over time
+monitoring_goc_project_counts_plot <- monitoring_goc_state_year %>%
+  ggplot(aes(x = year, y = n_projects, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "listed environmental monitoring projects in GoC states",
+    x = "reference year",
+    y = "number of projects",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(monitoring_goc_project_counts_plot)
+```
+
+## 5. Custom themes from project names and methods
+
+The official package has **no theme code** for monitoring projects.  
+I build my own themes from the project name and method text, so I can track what kind of monitoring shows up over time.
+
+```{r custom-theme-guide}
+# my own theme labels for this topic (not an inegi catalog)
+monitoring_theme_guide <- tribble(
+  ~theme, ~what_it_covers,
+  "air quality", "air quality networks, atmospheric pollutants, proaire, emissions reporting tied to air",
+  "potable water quality", "drinking water sources, physicochemical / bacteriological water, residual chlorine",
+  "clean beaches", "playas limpias / recreational seawater with primary contact, enterococcus sampling",
+  "bivalve sanitation", "mexican bivalve mollusc sanitation program, shellfish production area certification",
+  "red tide", "marea roja / harmful algal blooms, toxic phytoplankton surveillance",
+  "pesticides", "urban pesticide sale and application surveillance",
+  "food safety", "food safety / inocuidad sampling at points of sale or processors",
+  "forest fire monitoring", "forest fire detection, watchtowers, fire management programs",
+  "wildlife and ecosystems", "species or ecosystem monitoring (EX: golden eagle, high mountain forest)",
+  "urban heat islands", "urban heat island temperature stations",
+  "other", "projects that did not match the patterns above"
+)
+
+monitoring_theme_guide
+```
+
+```{r assign-custom-themes}
+# strip accents and lowercase so keyword matching is stable across years
+normalize_text <- function(x) {
+  x <- as.character(x)
+  x <- ifelse(is.na(x), "", x)
+  x <- iconv(x, from = "", to = "ASCII//TRANSLIT")
+  x <- ifelse(is.na(x), "", x)
+  tolower(x)
+}
+
+# first matching rule wins; keep marine/coastal rules before generic "agua"
+assign_monitoring_theme <- function(project_name, method_description) {
+  text <- paste(normalize_text(project_name), normalize_text(method_description))
+
+  case_when(
+    str_detect(text, "playas limpias|uso recreativo|contacto primario|enterococ|bactereologico de playas|bacteriologico de playas") ~ "clean beaches",
+    str_detect(text, "marea roja|fitoplancton|toxinas marinas") ~ "red tide",
+    str_detect(text, "moluscos bivalvos|bivalvos|sanidad de moluscos") ~ "bivalve sanitation",
+    str_detect(text, "cloro residual|agua potable|consumo humano|calidad (fisico|fisicoquim|microbiolog)|fuentes de abastecimiento") ~ "potable water quality",
+    str_detect(text, "islas de calor") ~ "urban heat islands",
+    str_detect(
+      text,
+      paste(
+        "calidad del aire|monitoreo atmosfer|contaminantes criterio|proaire|imeca",
+        "ozono|pm[- ]?2\\.5|pm[- ]?10|monoxido de carbono|dioxido de (azufre|nitrogeno)",
+        "emisiones a la atmosfera|contaminacion atmosfer|fuentes de emisiones",
+        "prevencion y control de la contaminacion|cedula de operacion",
+        sep = "|"
+      )
+    ) ~ "air quality",
+    str_detect(text, "plaguicid") ~ "pesticides",
+    str_detect(text, "inocuidad de alimentos|inocuidad") ~ "food safety",
+    str_detect(text, "incendio|manejo del fuego|puntos de calor") ~ "forest fire monitoring",
+    str_detect(text, "aguila|ecosistema|alta montan|fauna|flora") ~ "wildlife and ecosystems",
+    TRUE ~ "other"
+  )
+}
+
+# apply themes to every GoC project row
+monitoring_goc_projects_themed <- monitoring_goc_projects %>%
+  mutate(
+    theme = assign_monitoring_theme(project_name, method_description)
+  ) %>%
+  select(year, edition, project_id, cve_ent, estado, theme, project_name, method_description) %>%
+  arrange(year, theme, estado, project_name)
+
+monitoring_goc_projects_themed
+```
+
+```{r unique-programs-by-theme}
+# unique project names within each custom theme (across GoC states and years)
+monitoring_goc_unique_programs_by_theme <- monitoring_goc_projects_themed %>%
+  mutate(project_name_clean = str_squish(str_to_upper(normalize_text(project_name)))) %>%
+  distinct(theme, project_name_clean) %>%
+  arrange(theme, project_name_clean)
+
+monitoring_goc_unique_programs_by_theme
+
+# one row per theme, with unique names pasted together for a quick scan
+monitoring_goc_unique_programs_by_theme_summary <- monitoring_goc_unique_programs_by_theme %>%
+  group_by(theme) %>%
+  summarise(
+    n_unique_programs = n(),
+    program_names = paste(project_name_clean, collapse = " | "),
+    .groups = "drop"
+  ) %>%
+  arrange(theme)
+
+monitoring_goc_unique_programs_by_theme_summary
+```
+
+```{r plot-themes-over-time}
+# how many project rows fall in each custom theme each year (all GoC states)
+monitoring_goc_themes_by_year <- monitoring_goc_projects_themed %>%
+  count(year, theme, name = "n_project_rows")
+
+monitoring_goc_themes_by_year
+
+monitoring_goc_themes_plot <- monitoring_goc_themes_by_year %>%
+  ggplot(aes(x = year, y = n_project_rows, fill = theme)) +
+  geom_col(position = "stack") +
+  labs(
+    title = "GoC environmental monitoring projects by custom theme over time",
+    x = "reference year",
+    y = "number of project rows",
+    fill = "theme"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+ggplotly(monitoring_goc_themes_plot)
+```
+
+```{r plot-themes-by-state-latest}
+# theme mix by state in the latest year only
+latest_monitoring_year_themed <- max(monitoring_goc_projects_themed$year, na.rm = TRUE)
+
+monitoring_goc_themes_latest <- monitoring_goc_projects_themed %>%
+  filter(year == latest_monitoring_year_themed) %>%
+  count(estado, theme, name = "n_project_rows")
+
+monitoring_goc_themes_latest
+
+monitoring_goc_themes_latest_plot <- monitoring_goc_themes_latest %>%
+  ggplot(aes(x = reorder(estado, n_project_rows, sum), y = n_project_rows, fill = theme)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = paste("GoC monitoring themes in", latest_monitoring_year_themed),
+    x = "state",
+    y = "number of project rows",
+    fill = "theme"
+  ) +
+  theme_minimal()
+
+ggplotly(monitoring_goc_themes_latest_plot)
+```
+
+```{r theme-presence-over-time}
+# for selected ocean-relevant themes: did any GoC state report that theme each year?
+ocean_themes <- c("clean beaches", "bivalve sanitation", "red tide")
+
+monitoring_goc_ocean_theme_presence <- monitoring_goc_projects_themed %>%
+  filter(theme %in% ocean_themes) %>%
+  distinct(year, estado, theme) %>%
+  count(year, theme, name = "n_states_with_theme")
+
+monitoring_goc_ocean_theme_presence
+
+monitoring_goc_ocean_theme_plot <- monitoring_goc_ocean_theme_presence %>%
+  ggplot(aes(x = year, y = n_states_with_theme, color = theme, group = theme)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "GoC states reporting ocean-relevant monitoring themes",
+    x = "reference year",
+    y = "n states with at least one project",
+    color = "theme"
+  ) +
+  theme_minimal()
+
+ggplotly(monitoring_goc_ocean_theme_plot)
+```
+
+```{r check-other-theme}
+# anything left in "other"? if so, maybe adjust the keyword rules
+monitoring_goc_projects_other <- monitoring_goc_projects_themed %>%
+  filter(theme == "other") %>%
+  select(year, estado, project_name, method_description)
+
+monitoring_goc_projects_other
+```
+
+## 6. What information is available here? (short takeaways)
+
+From this topic, I can know for each GoC state and year:
+
+1. Whether the state said it carried out environmental monitoring (`did_monitoring`).  
+2. How many monitoring projects it listed (`n_projects`, counted from the project list).  
+3. The project names and a short method description.  
+4. A **custom theme** based on name + method text (air quality, potable water, clean beaches, bivalves, red tide, and so on).
+
+What I **cannot** know from this alone:
+
+- An official INEGI theme code (there is none; themes above are mine).  
+- How often or how long the monitoring ran (except when the method text happens to say so).  
+- Whether the data are public or used for decisions.
+
+First look at the local mirror: most GoC states answered yes in most years, Sinaloa answered no from the 2022 reference year on, and Sonora answered no or does not know until the latest year.
+
+Custom themes that show up repeatedly in GoC:
+
+- **air quality** networks (most inland and coastal states)  
+- **potable water quality** and **pesticides** (especially BCS)  
+- **clean beaches** (BCS, Nayarit)  
+- **bivalve sanitation** and **red tide** (BCS)  
+- smaller sets: forest fires, wildlife, urban heat islands, food safety
+
+For an ecological program resilience score, options include:
+
+- **raw capacity = `n_projects` (0 when `did_monitoring = no`)**, then rescale across GoC  
+- or a coastal subset: count only `clean beaches` + `bivalve sanitation` + `red tide`
+
+Useful objects saved in this script:
+
+- `monitoring_census_years_table`  
+- `monitoring_dictionary_table`  
+- `monitoring_column_guide`  
+- `monitoring_theme_guide`  
+- `monitoring_goc_state_summary`  
+- `monitoring_goc_projects`  
+- `monitoring_goc_projects_themed`  
+- `monitoring_goc_unique_programs_by_theme`  
+- `monitoring_goc_unique_programs_by_theme_summary`  
+- `monitoring_goc_themes_by_year`  
+- `monitoring_goc_state_year`
+
+## 7. Quick peek: rescale to a 0 to 1 resilience score
+
+This is only a first look, so I can see whether a simple score seems usable.
+
+I use the same idea as the other OHI GoC scripts: take the raw capacity, set the reference high value to the 90th percentile of observed GoC values, then divide and cap at 1. Higher capacity is closer to 1. Zero stays zero.
+
+raw capacity is listed monitoring projects, with 0 when the state said no.
+
+```{r peek-rescale}
+# simple p90 rescale across all observed GoC values in this topic
+quantile_p <- 0.90
+
+rescale_to_resilience <- function(x, quantile_p = 0.90) {
+  x_obs <- x[!is.na(x)]
+  if (length(x_obs) == 0) {
+    return(rep(NA_real_, length(x)))
+  }
+  ref_high <- as.numeric(quantile(x_obs, probs = quantile_p, na.rm = TRUE))
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    ref_high <- max(x_obs, na.rm = TRUE)
+  }
+  if (!is.finite(ref_high) || ref_high <= 0) {
+    return(rep(0, length(x)))
+  }
+  pmin(1, x / ref_high)
+}
+
+monitoring_goc_resilience_peek <- monitoring_goc_state_year %>%
+  mutate(
+    raw_capacity = if_else(did_monitoring_code == "2", 0, as.numeric(n_projects)),
+    resilience = rescale_to_resilience(raw_capacity, quantile_p = quantile_p)
+  ) %>%
+  select(year, estado, raw_capacity, resilience) %>%
+  arrange(year, estado)
+
+monitoring_goc_resilience_peek
+```
+
+```{r plot-resilience-peek}
+# line plot of the quick 0 to 1 peek score
+monitoring_goc_resilience_peek_plot <- monitoring_goc_resilience_peek %>%
+  filter(!is.na(resilience)) %>%
+  ggplot(aes(x = year, y = resilience, color = estado, group = estado)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    title = "quick GoC resilience peek (p90 rescale)",
+    x = "reference year",
+    y = "resilience (0 to 1)",
+    color = "state"
+  ) +
+  theme_minimal()
+
+ggplotly(monitoring_goc_resilience_peek_plot)
+```
+
+## 8. Notes for a later rescale decision
+
+- Keep this topic in the ecological program resilience composite? (yes / no / maybe)  
+- Does this simple p90 score look sensible, or do I want a different raw signal (all projects vs coastal themes only)?  
+- Keep the custom themes as is, or refine keywords after checking `monitoring_goc_projects_other`?  
+- Any years to drop because the schema is too different?  
+- Confidence in these self reported numbers:
+
+```{r session}
+sessionInfo()
+```
