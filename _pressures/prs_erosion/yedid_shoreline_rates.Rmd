@@ -1,0 +1,480 @@
+---
+title: "Shoreline-change transects from Zambrano-Medina and colleagues"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+This notebook looks at the shoreline transects before any pressure is calculated.
+The files were provided by Yedid Zambrano-Medina. They come from the Digital
+Shoreline Analysis System runs behind Zambrano-Medina et al. (2023, *Land*)
+and Franco-Ochoa et al. (2020, *Applied Sciences*).
+
+Each row is one transect: a short line cast across the shore. The number on
+that line is how fast the wet–dry line moved, in meters per year. A negative
+rate is movement inland. A positive rate is movement seaward. That is the
+sign used by DSAS and by the methodology note stored with these files.
+
+The statistic in the files is the end point rate (EPR). It uses the first
+shoreline and the last shoreline only. The 2023 paper also reports a linear
+regression rate through five dates (1981, 1993, 2004, 2010, and 2020). That
+regression rate is not in these shapefiles.
+
+```{r setup}
+library(sf)
+library(tidyverse)
+library(scales)
+library(knitr)
+
+sf_use_s2(FALSE)
+knitr::opts_chunk$set(fig.width = 8, fig.height = 6, message = FALSE, warning = FALSE)
+
+target_crs <- "EPSG:6372"
+
+data_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/Yedid_coastal_erosion/DATOS_EROSION_CRUDOS"
+rgn_path <- "/home/frazier/ohi_goc_prep/spatial/ohi_regions/goc_ohi_rgns.shp"
+
+int_dir <- "/home/frazier/ohi_goc_prep/_pressures/prs_erosion/int"
+dir.create(int_dir, showWarnings = FALSE, recursive = TRUE)
+
+# One shapefile per state. Baja California and Sonora are UTM zone 12.
+# Sinaloa and Nayarit are UTM zone 13. They are transformed before they are combined.
+state_files <- tibble(
+  state = c(
+    "Baja California",
+    "Baja California Sur",
+    "Sonora",
+    "Sinaloa",
+    "Nayarit"
+  ),
+  file = c(
+    "rates_BC_Norte.shp",
+    "rates_BC_Sur.shp",
+    "rates_Sonora.shp",
+    "rates_Sinaloa.shp",
+    "rates_Nayarit.shp"
+  )
+)
+```
+
+## 1. Read the transects
+
+The five files use the same columns. `EPR` is the rate in meters per year.
+`NSM` is the net movement in meters between the first and last shoreline.
+`SCE` is the distance between the two shoreline positions that are farthest
+apart. `EPRunc` is the uncertainty of the end point rate, also in meters per
+year. `ShrCount` is how many shoreline dates the transect actually hit.
+
+```{r read}
+transects <- state_files %>%
+  mutate(path = file.path(data_dir, file)) %>%
+  rowwise() %>%
+  group_split() %>%
+  lapply(function(one) {
+    st_read(one$path, quiet = TRUE) %>%
+      st_transform(target_crs) %>%
+      mutate(state = one$state)
+  }) %>%
+  bind_rows() %>%
+  st_make_valid()
+
+transects <- transects %>%
+  mutate(
+    # DSAS stores erosion as a negative rate.
+    movement = case_when(
+      EPR < 0 ~ "Erosion",
+      EPR > 0 ~ "Accretion",
+      TRUE ~ "No net change"
+    )
+  )
+
+cat("Transects:", nrow(transects), "\n")
+cat("Columns:", paste(names(transects), collapse = ", "), "\n")
+```
+
+The 2023 paper describes 33,225 transects. The count above is the count in
+these five files. A larger count means some transects in the files were
+outside the set used in that paper, or were drawn on a coast the paper did
+not include.
+
+```{r count-by-state}
+count_by_state <- transects %>%
+  st_drop_geometry() %>%
+  count(state, name = "transects")
+
+kable(
+  count_by_state,
+  col.names = c("State file", "Transects"),
+  caption = "Transects in each state file. These files do not follow the nine OHI regions."
+)
+```
+
+## 2. What the columns say
+
+`ShrCount` tells whether a transect used two shorelines or more. An end point
+rate needs only two. If every transect has `ShrCount` of 2, these files do
+not contain the middle dates from 1993, 2004, and 2010.
+
+With only two shorelines, the shoreline change envelope (`SCE`) is the same
+distance as the net movement (`NSM`), apart from rounding. The check below
+counts how often that is true.
+
+```{r two-shorelines}
+shoreline_count <- transects %>%
+  st_drop_geometry() %>%
+  count(ShrCount, name = "transects") %>%
+  mutate(share = transects / sum(transects))
+
+kable(
+  shoreline_count,
+  digits = 3,
+  col.names = c("Shorelines hit", "Transects", "Share"),
+  caption = "ShrCount is the number of shoreline dates used on that transect."
+)
+
+envelope_check <- transects %>%
+  st_drop_geometry() %>%
+  mutate(same_distance = abs(SCE - abs(NSM)) < 0.05) %>%
+  summarise(
+    transects = n(),
+    envelope_matches_net = sum(same_distance),
+    share = mean(same_distance)
+  )
+
+kable(
+  envelope_check,
+  digits = 3,
+  col.names = c("Transects", "SCE matches the absolute NSM", "Share"),
+  caption = "With two shorelines, SCE and the absolute value of NSM are the same distance."
+)
+```
+
+## 3. The rate and the net movement
+
+The end point rate is the net movement divided by the years between the first
+and last shoreline. These files do not store those two years. Dividing `NSM`
+by `EPR` recovers the span, in years, for each transect. The 2023 analysis
+runs from 1981 to 2020, which is 39 years. A span near 38 or 39 years means
+the endpoint pair is that long study, not a shorter recent window.
+
+```{r year-span}
+year_span <- transects %>%
+  st_drop_geometry() %>%
+  filter(EPR != 0) %>%
+  mutate(years = NSM / EPR) %>%
+  group_by(state) %>%
+  summarise(
+    median_years = median(years),
+    p05_years = quantile(years, 0.05),
+    p95_years = quantile(years, 0.95),
+    .groups = "drop"
+  )
+
+kable(
+  year_span,
+  digits = 2,
+  col.names = c("State file", "Median years", "5th percentile", "95th percentile"),
+  caption = "Years implied by NSM divided by EPR. This is the gap between the first and last shoreline."
+)
+```
+
+```{r epr-quantiles}
+epr_quantiles <- transects %>%
+  st_drop_geometry() %>%
+  group_by(state) %>%
+  summarise(
+    minimum = min(EPR),
+    p05 = quantile(EPR, 0.05),
+    median = median(EPR),
+    p95 = quantile(EPR, 0.95),
+    maximum = max(EPR),
+    .groups = "drop"
+  )
+
+kable(
+  epr_quantiles,
+  digits = 2,
+  col.names = c("State file", "Minimum", "5th percentile", "Median", "95th percentile", "Maximum"),
+  caption = "End point rate, meters per year. Negative is inland movement."
+)
+```
+
+The extremes are much larger than the median. A rate of tens of meters per
+year is unlikely to be a beach moving as a whole. It can be a channel mouth,
+a spit, or a place where the wet–dry line was hard to trace. The histogram
+below is limited to −15 to 10 m/year so the center of the distribution is
+visible. The minimum and maximum in the table above are the values outside
+that window.
+
+```{r epr-histogram}
+p_epr <- transects %>%
+  st_drop_geometry() %>%
+  ggplot(aes(EPR)) +
+  geom_histogram(binwidth = 0.25, fill = "#2c7fb8", color = NA) +
+  geom_vline(xintercept = 0, color = "grey20") +
+  coord_cartesian(xlim = c(-15, 10)) +
+  facet_wrap(vars(state), scales = "free_y", ncol = 1) +
+  labs(
+    title = "End point rate by state",
+    subtitle = "The window is −15 to 10 m/year. The vertical line is no net movement.",
+    x = "End point rate (m/year)",
+    y = "Transects"
+  ) +
+  theme_minimal()
+
+ggsave(file.path(int_dir, "epr_histogram_by_state.png"), p_epr, width = 8, height = 9, dpi = 120)
+p_epr
+```
+
+## 4. Erosion and accretion
+
+A negative rate is counted as erosion. A positive rate is counted as
+accretion. The shares below can be set next to the 2023 paper, with care.
+The paper's 72% is the share of transects whose five-date regression slope
+was negative. The shares here are the end point rate, and the set of
+transects may not be identical.
+
+The paper's shares, for that regression rate, were about 88% of Sonora, 78%
+of Sinaloa, 66% of Baja California Sur, and 48% of Baja California.
+
+```{r erosion-share}
+erosion_share <- transects %>%
+  st_drop_geometry() %>%
+  group_by(state) %>%
+  summarise(
+    transects = n(),
+    erosion = mean(EPR < 0),
+    accretion = mean(EPR > 0),
+    no_change = mean(EPR == 0),
+    median_epr = median(EPR),
+    .groups = "drop"
+  )
+
+kable(
+  erosion_share,
+  digits = 3,
+  col.names = c(
+    "State file", "Transects", "Share eroding", "Share accreting",
+    "Share with no change", "Median EPR (m/year)"
+  ),
+  caption = "Sign of the end point rate. Erosion is a negative rate."
+)
+
+gulf_share <- transects %>%
+  st_drop_geometry() %>%
+  summarise(
+    transects = n(),
+    erosion = mean(EPR < 0),
+    accretion = mean(EPR > 0)
+  )
+
+kable(
+  gulf_share,
+  digits = 3,
+  col.names = c("Transects", "Share eroding", "Share accreting"),
+  caption = "All five state files together."
+)
+```
+
+```{r erosion-bars}
+p_share <- erosion_share %>%
+  ggplot(aes(reorder(state, erosion), erosion)) +
+  geom_col(fill = "#d95f0e", width = 0.7) +
+  geom_text(aes(label = percent(erosion, accuracy = 1)), hjust = -0.1, size = 3.5) +
+  coord_flip(ylim = c(0, 1)) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Share of transects with inland movement",
+    x = NULL,
+    y = "Share with a negative end point rate"
+  ) +
+  theme_minimal()
+
+ggsave(file.path(int_dir, "erosion_share_by_state.png"), p_share, width = 8, height = 4.5, dpi = 120)
+p_share
+```
+
+## 5. Uncertainty
+
+`EPRunc` is the uncertainty DSAS attached to the end point rate. A rate
+smaller than its uncertainty is a weak movement. The table compares the
+median rate with the median uncertainty. It does not repeat the paper's
+significance test, because that test was for the five-date regression.
+
+```{r uncertainty}
+uncertainty <- transects %>%
+  st_drop_geometry() %>%
+  group_by(state) %>%
+  summarise(
+    median_epr = median(EPR),
+    median_uncertainty = median(EPRunc),
+    rate_larger_than_uncertainty = mean(abs(EPR) > EPRunc),
+    .groups = "drop"
+  )
+
+kable(
+  uncertainty,
+  digits = 2,
+  col.names = c(
+    "State file",
+    "Median EPR (m/year)",
+    "Median uncertainty (m/year)",
+    "Share whose rate exceeds its uncertainty"
+  ),
+  caption = "EPRunc is the DSAS uncertainty of the end point rate."
+)
+```
+
+## 6. Where the transects sit
+
+The state files cut across the OHI regions. Baja California contains regions
+1 and 2. Baja California Sur contains regions 3 and 4. Sonora contains
+regions 5, 6, and 7. Sinaloa is region 8, and Nayarit is region 9, but both
+state files can include coast outside those marine regions. The map shows
+the OHI land in grey and the marine regions in blue. Transect color is the
+end point rate, drawn only from −5 to 5 m/year so a few extreme mouths do
+not set the color scale.
+
+```{r map}
+regions <- st_read(rgn_path, quiet = TRUE) %>%
+  st_make_valid() %>%
+  st_transform(target_crs) %>%
+  mutate(region_label = paste("Region", as.integer(str_remove(rgn_id, "Region_"))))
+
+land <- regions %>% filter(location == "land")
+marine <- regions %>% filter(location == "marine")
+
+map_rates <- transects %>%
+  mutate(epr_display = pmin(pmax(EPR, -5), 5))
+
+p_map <- ggplot() +
+  geom_sf(data = land, fill = "grey92", color = NA) +
+  geom_sf(data = marine, fill = "#d6eaf8", color = NA) +
+  geom_sf(data = map_rates, aes(color = epr_display), linewidth = 0.15) +
+  scale_color_gradient2(
+    low = "#d95f0e",
+    mid = "grey80",
+    high = "#2c7fb8",
+    midpoint = 0,
+    name = "m/year",
+    limits = c(-5, 5)
+  ) +
+  labs(
+    title = "End point rate along the state shorelines",
+    subtitle = "Orange is inland movement. Blue is seaward movement. Colors stop at −5 and 5 m/year."
+  ) +
+  theme_void()
+
+ggsave(file.path(int_dir, "epr_map.png"), p_map, width = 8, height = 9, dpi = 120)
+p_map
+```
+
+A closer window uses the Sonora transect nearest that state's median erosion
+rate. The lines are the transects. Their length is the cast across the
+shore, about 150 m in these files. The spacing along the shore is the 100 m
+interval described in the paper. Spacing is not a column in the file.
+
+```{r zoom}
+sonora_anchor <- transects %>%
+  filter(state == "Sonora", EPR < 0) %>%
+  mutate(distance_from_median = abs(EPR - median(EPR))) %>%
+  slice_min(distance_from_median, n = 1, with_ties = FALSE)
+
+zoom_window <- st_buffer(st_centroid(sonora_anchor), 8000)
+
+p_zoom <- ggplot() +
+  geom_sf(data = land, fill = "grey92", color = NA) +
+  geom_sf(data = marine, fill = "#d6eaf8", color = NA) +
+  geom_sf(
+    data = map_rates %>% st_filter(zoom_window),
+    aes(color = epr_display),
+    linewidth = 0.4
+  ) +
+  scale_color_gradient2(
+    low = "#d95f0e",
+    mid = "grey80",
+    high = "#2c7fb8",
+    midpoint = 0,
+    name = "m/year",
+    limits = c(-5, 5)
+  ) +
+  coord_sf(xlim = st_bbox(zoom_window)[c("xmin", "xmax")], ylim = st_bbox(zoom_window)[c("ymin", "ymax")]) +
+  labs(
+    title = "Transects near the Sonora median erosion rate",
+    subtitle = "Each line is one transect. The color is the end point rate."
+  ) +
+  theme_void()
+
+ggsave(file.path(int_dir, "epr_zoom_sonora.png"), p_zoom, width = 7, height = 7, dpi = 120)
+p_zoom
+```
+
+The state outlines and the nine regions are not the same coast. A transect is
+counted in a region when its midpoint falls in that region's marine polygon.
+Transects whose midpoint is on land, or on a coast outside the nine regions,
+are left as outside. A midpoint that touches two regions is counted once.
+
+```{r region-overlap}
+# The marine outlines are too detailed for a point-in-polygon test at full
+# resolution. Simplifying by 100 m keeps the region each midpoint falls in,
+# and makes the count finish quickly.
+marine_simple <- marine %>%
+  st_simplify(dTolerance = 100, preserveTopology = TRUE) %>%
+  st_make_valid()
+
+midpoints <- transects %>%
+  mutate(transect_key = row_number()) %>%
+  st_centroid()
+
+in_region <- st_join(
+  midpoints,
+  marine_simple %>% select(rgn_id, region_label),
+  join = st_intersects,
+  left = TRUE
+) %>%
+  group_by(transect_key) %>%
+  slice(1) %>%
+  ungroup()
+
+region_counts <- in_region %>%
+  st_drop_geometry() %>%
+  mutate(region_label = if_else(is.na(region_label), "Outside the nine regions", region_label)) %>%
+  count(state, region_label, name = "transects") %>%
+  arrange(state, region_label)
+
+kable(
+  region_counts,
+  col.names = c("State file", "Where the midpoint falls", "Transects"),
+  caption = "State files split across OHI regions. A midpoint on land or outside the Gulf is outside."
+)
+
+outside_share <- in_region %>%
+  st_drop_geometry() %>%
+  summarise(
+    transects = n(),
+    outside = sum(is.na(rgn_id)),
+    share_outside = mean(is.na(rgn_id))
+  )
+
+kable(
+  outside_share,
+  digits = 3,
+  col.names = c("Transects", "Outside the nine marine regions", "Share outside"),
+  caption = "Share of transects that do not fall in an OHI marine region."
+)
+```
+
+## 7. What this file does not decide
+
+The methodology note proposes a pressure from these rates. Erosion would be
+kept as a positive magnitude, accretion would be set to zero, and the
+magnitude would be divided by the 95th percentile of erosion rates in the
+Gulf. Values above that percentile would be set to 1. That step is not taken
+here.
+
+Three facts matter before that step. The rate in the file is an end point
+between two shorelines, not the five-date regression in the paper. Rocky
+shore and sandy shore are not separated. The state files are not the nine
+OHI regions, so a regional score still has to cut the transects to the OHI
+coast.
