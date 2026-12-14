@@ -1,0 +1,500 @@
+---
+title: "OHI GoC: CCE current status (education, civic, and social)"
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+editor_options:
+  chunk_output_type: console
+---
+
+# CCE current status: average of education, civic, and social
+
+In this script I put the three Coastal Community Engagement components together into one CCE current status score from 0 to 100 for Sense of Place in the GoC.
+
+The updated framework says CCE is the average of:
+
+1. Marine and environmental education programs (the educational component)
+2. Citizen participation space availability (the civic component)
+3. Social infrastructure (for now, non natural cultural places employees)
+
+So first I build the social score, then I average education, civic, and social into CCE for 2020 to 2024.
+
+## How I calculate it
+
+1. I read the beach adoption status from Ama tu Playa / Adopta una Playa, and the non natural cultural places employee status (75th quantile, capped at 100). Beach stays in the script for later, but I do not put it into social yet.
+2. For now, social status is cultural places alone. Averaging in beach adoption would score most years as zero even though the national campaign was not in place yet, which would unfairly pull social down. Once beach adoption has a real multi year series, we can average it back in with cultural places.
+3. I read the educational status and the civic participation status that I already saved in the education and civic scripts.
+4. Civic is observed in 2020, 2022, and 2024. I linearly interpolate the years in between (2021 and 2023) within each region, and I keep civic only for 2020 to 2024. I do not extrapolate before the first or after the last observed year for that region.
+5. CCE status is the simple average of education, civic, and social for each region and year, clipped to 2020 to 2024. When a component is missing for a year, I average the ones that exist.
+
+## Things to keep in mind
+
+1. Beach adoption is scored as 0 for 2019 through 2024 because the national campaign starts with the 2025 to 2030 strategy. That is why I leave it out of social for now. It would not make sense to treat "program not started yet" as a real zero for coastal social infrastructure.
+2. Cultural places use employees per coastal population scaled to the 75th quantile across regions and years. That is the social layer used in CCE for now.
+3. Region 2 beach adoption stays `NA` with the reason `no beaches in program inventory`. I do not invent a 0 or a 100 there.
+4. Region 1 has no civic score in 2020 (San Felipe baseline starts later), so after interpolation Region 1 civic still starts in 2022, with 2023 filled between 2022 and 2024.
+5. Education also has 2019, and cultural places run through 2026, but the final CCE series is clipped to 2020 to 2024 so the three components line up.
+
+```{r setup}
+library(tidyverse)
+library(plotly)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r paths}
+# education score from cce_education_status.qmd (github_dir)
+edu_path <- here::here(
+  "SP",
+  "v2026",
+  "CCE",
+  "updated_framework",
+  "education",
+  "output",
+  "cce_education_status.csv"
+)
+
+# civic score from cce_civic_status.qmd (out_dir)
+civic_path <- here::here(
+  "SP",
+  "v2026",
+  "CCE",
+  "updated_framework",
+  "civic",
+  "output",
+  "cce_civic_participation_status.csv"
+)
+
+# beach adoption from ama_tu_playa.qmd
+beach_path <- here::here(
+  "/home/shares/ohi/OHI_GOC/goal_prep/sp/cce/v2026/old_methods/output",
+  "current_status_ama_tu_playa_progress_072326.csv"
+)
+
+# cultural places from cs_non_natural_cultural_places.qmd (75th quantile)
+culture_path <- here::here(
+  "/home/shares/ohi/OHI_GOC/goal_prep/sp/cce/v2026/old_methods/output",
+  "cultural_places_employees_per_pop_current_status_75th_quantile.csv"
+)
+
+# where I save the social and CCE scores
+social_out_dir <- here::here(
+  "SP",
+  "v2026",
+  "CCE",
+  "updated_framework",
+  "social",
+  "output"
+)
+output_dir <- here::here(
+  "SP",
+  "v2026",
+  "CCE",
+  "updated_framework",
+  "output"
+)
+
+dir.create(social_out_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r constants}
+region_labels <- c(
+  Region_1 = "Western Upper Gulf",
+  Region_2 = "Western Midriff Islands",
+  Region_3 = "Western Central Gulf",
+  Region_4 = "Western Southern Gulf",
+  Region_5 = "Eastern Upper Gulf",
+  Region_6 = "Eastern Midriff Islands",
+  Region_7 = "Southern Sonora Coast",
+  Region_8 = "Sinaloa Coast",
+  Region_9 = "Southeastern Gulf"
+)
+
+region_colors <- c(
+  "Western Upper Gulf" = "#C03729",
+  "Western Midriff Islands" = "#E68C7C",
+  "Western Central Gulf" = "#FC8F24",
+  "Western Southern Gulf" = "#DCAA38",
+  "Eastern Upper Gulf" = "#CBD2A0",
+  "Eastern Midriff Islands" = "#98A25A",
+  "Southern Sonora Coast" = "#747428",
+  "Sinaloa Coast" = "#627391",
+  "Southeastern Gulf" = "#8D61A9",
+  "INDEX" = "#111111"
+)
+```
+
+## 1. Social infrastructure: cultural places for now (beach kept for later)
+
+I read both social layers. Beach adoption is the share of SEMARNAT program inventory beaches already adopted. Cultural places is employees in non natural cultural establishments per coastal population, scaled to the 75th quantile and capped at 100.
+
+For now I use cultural places alone as social status. Beach adoption is kept in the tables and plots so we can bring it back later, but scoring it as zero before 2025 would punish regions for a program that did not exist yet.
+
+```{r read_social}
+beach <- read_csv(beach_path, show_col_types = FALSE)
+
+# older single year csvs may lack a year column
+if (!"year" %in% names(beach)) {
+  beach <- beach %>% mutate(year = 2025L)
+}
+
+if (!"reason" %in% names(beach)) {
+  beach <- beach %>% mutate(reason = NA_character_)
+}
+
+beach <- beach %>%
+  transmute(
+    rgn_id,
+    year = as.integer(year),
+    ama_status = current_status,
+    reason
+  )
+
+# keep region 2 explicit if an older file dropped it
+if (!"Region_2" %in% beach$rgn_id) {
+  beach <- bind_rows(
+    beach,
+    tidyr::crossing(
+      rgn_id = "Region_2",
+      year = 2019:2025
+    ) %>%
+      mutate(
+        ama_status = NA_real_,
+        reason = "no beaches in program inventory"
+      )
+  )
+} else {
+  beach <- beach %>%
+    mutate(
+      reason = if_else(
+        rgn_id == "Region_2" & is.na(ama_status),
+        "no beaches in program inventory",
+        reason
+      )
+    )
+}
+
+culture <- read_csv(culture_path, show_col_types = FALSE) %>%
+  transmute(
+    rgn_id,
+    year = as.integer(data_year),
+    cult_status = score
+  )
+
+beach %>%
+  filter(rgn_id == "Region_2") %>%
+  distinct(rgn_id, ama_status, reason)
+
+culture %>%
+  count(year)
+```
+
+Social status is cultural places for now. Beach stays joined so we can see it beside cultural places, but it does not enter `status_social`.
+
+```{r social_status}
+social_years <- sort(unique(c(beach$year, culture$year)))
+social_regions <- sort(unique(c(beach$rgn_id, culture$rgn_id)))
+
+social_status <- tidyr::crossing(
+  rgn_id = social_regions,
+  year = social_years
+) %>%
+  left_join(culture, by = c("rgn_id", "year")) %>%
+  left_join(beach, by = c("rgn_id", "year")) %>%
+  mutate(
+    # for now: social = cultural places only
+    # beach (ama_status) is kept in the table but not averaged in, because
+    # 2019-2024 are zeros only because the program had not started yet
+    status_social = cult_status,
+    region_name = unname(region_labels[rgn_id])
+  ) %>%
+  arrange(rgn_id, year)
+
+social_status %>%
+  select(year, rgn_id, region_name, ama_status, cult_status, status_social, reason) %>%
+  head(20)
+```
+
+```{r save_social}
+write_csv(
+  social_status %>%
+    transmute(rgn_id, year, status_score = status_social),
+  file.path(social_out_dir, "cce_social_status.csv")
+)
+
+write_csv(
+  social_status %>%
+    transmute(
+      rgn_id,
+      region_name,
+      year,
+      ama_status,
+      cult_status,
+      status_social,
+      reason
+    ),
+  file.path(social_out_dir, "cce_social_status_w_detail.csv")
+)
+
+list.files(social_out_dir, pattern = "cce_social_status")
+```
+
+## 2. Education and civic scores
+
+These are already on the 0 to 100 scale from the education and civic scripts. I only rename them so the three components sit side by side.
+
+Civic is observed in 2020, 2022, and 2024. I expand each region to 2020 through 2024 and linearly interpolate the missing years in between. I do not fill years outside each region's first and last observed civic year.
+
+```{r read_education_civic}
+education <- read_csv(edu_path, show_col_types = FALSE) %>%
+  transmute(
+    rgn_id,
+    year = as.integer(year),
+    status_education = status_score
+  )
+
+civic_observed <- read_csv(civic_path, show_col_types = FALSE) %>%
+  transmute(
+    rgn_id,
+    year = as.integer(year),
+    status_civic = score
+  )
+
+# keep civic only for 2020 to 2024, and interpolate 2021 and 2023 within each region
+civic <- tidyr::crossing(
+  rgn_id = paste0("Region_", 1:9),
+  year = 2020:2024
+) %>%
+  left_join(civic_observed, by = c("rgn_id", "year")) %>%
+  group_by(rgn_id) %>%
+  arrange(year, .by_group = TRUE) %>%
+  mutate(
+    status_civic = {
+      ok <- !is.na(status_civic)
+      if (sum(ok) >= 2) {
+        approx(
+          x = year[ok],
+          y = status_civic[ok],
+          xout = year,
+          method = "linear",
+          rule = 1
+        )$y
+      } else {
+        status_civic
+      }
+    }
+  ) %>%
+  ungroup()
+
+education %>% count(year)
+civic_observed %>% count(year) # observed CNGMD years only; Region 1 missing in 2020
+civic %>% count(year)
+civic %>%
+  filter(rgn_id %in% c("Region_1", "Region_2")) %>%
+  select(rgn_id, year, status_civic) %>%
+  arrange(rgn_id, year)
+```
+
+## 3. CCE status: average of the three components (2020 to 2024)
+
+Now I join education, civic, and social, take a simple average, and clip the CCE series to 2020 to 2024 so the three components line up. Later we can change the weights if one component should matter more.
+
+```{r cce_status}
+cce_years <- 2020:2024
+
+cce_status <- tidyr::crossing(
+  rgn_id = paste0("Region_", 1:9),
+  year = cce_years
+) %>%
+  left_join(education, by = c("rgn_id", "year")) %>%
+  left_join(civic, by = c("rgn_id", "year")) %>%
+  left_join(
+    social_status %>%
+      select(rgn_id, year, status_social, ama_status, cult_status, reason),
+    by = c("rgn_id", "year")
+  ) %>%
+  mutate(
+    status_cce = rowMeans(
+      cbind(status_education, status_civic, status_social),
+      na.rm = TRUE
+    ),
+    status_cce = if_else(is.nan(status_cce), NA_real_, status_cce),
+    n_components = rowSums(
+      !is.na(cbind(status_education, status_civic, status_social))
+    ),
+    region_name = unname(region_labels[rgn_id]),
+    hover_cce = paste0(
+      region_name, "<br>",
+      "Year: ", year, "<br>",
+      "CCE status: ", round(status_cce, 1), "<br>",
+      "Education: ", ifelse(is.na(status_education), "NA", round(status_education, 1)), "<br>",
+      "Civic: ", ifelse(is.na(status_civic), "NA", round(status_civic, 1)), "<br>",
+      "Social (cultural places): ", ifelse(is.na(status_social), "NA", round(status_social, 1)), "<br>",
+      "Components used: ", n_components
+    )
+  ) %>%
+  arrange(rgn_id, year)
+
+cce_status %>%
+  filter(n_components > 0) %>%
+  select(
+    year, region_name,
+    status_education, status_civic, status_social,
+    status_cce, n_components
+  ) %>%
+  arrange(year, region_name)
+```
+
+```{r save_cce}
+write_csv(
+  cce_status %>%
+    filter(n_components > 0) %>%
+    transmute(rgn_id, year, status_score = status_cce),
+  file.path(output_dir, "cce_current_status.csv")
+)
+
+write_csv(
+  cce_status %>%
+    filter(n_components > 0) %>%
+    transmute(
+      rgn_id,
+      region_name,
+      year,
+      status_education,
+      status_civic,
+      status_social,
+      ama_status,
+      cult_status,
+      status_cce,
+      n_components,
+      reason
+    ),
+  file.path(output_dir, "cce_current_status_w_detail.csv")
+)
+
+list.files(output_dir, pattern = "cce_current_status")
+```
+
+## 4. Plots
+
+I love making line plots with plotly so I can hover over the points. The black line is the mean of the nine regions, which I call INDEX.
+
+```{r plot_helpers}
+add_index <- function(df, value_col) {
+  regions_only <- df %>%
+    filter(!is.na(.data[[value_col]])) %>%
+    mutate(region_name = factor(region_name, levels = names(region_colors)))
+
+  index_line <- regions_only %>%
+    group_by(year) %>%
+    summarise(value = mean(.data[[value_col]], na.rm = TRUE), .groups = "drop") %>%
+    mutate(region_name = factor("INDEX", levels = names(region_colors)))
+
+  bind_rows(
+    regions_only %>% transmute(year, region_name, value = .data[[value_col]]),
+    index_line
+  ) %>%
+    arrange(region_name, year)
+}
+
+plot_status_series <- function(df, title, y_title = "Status (0 to 100)") {
+  plot_ly(
+    df,
+    x = ~year,
+    y = ~value,
+    color = ~region_name,
+    colors = region_colors,
+    type = "scatter",
+    mode = "lines+markers"
+  ) %>%
+    layout(
+      title = title,
+      xaxis = list(title = "Year", dtick = 1),
+      yaxis = list(title = y_title, range = c(0, 105)),
+      legend = list(title = list(text = "Region"))
+    )
+}
+```
+
+### Social components and social status
+
+Beach is plotted for reference, but social status used in CCE is cultural places only for now.
+
+```{r plot_social}
+p_ama <- plot_status_series(
+  add_index(social_status, "ama_status"),
+  "Beach adoption (kept for later; not in social yet)"
+)
+p_ama
+
+p_cult <- plot_status_series(
+  add_index(social_status, "cult_status"),
+  "Non natural cultural places employees"
+)
+p_cult
+
+p_social <- plot_status_series(
+  add_index(social_status, "status_social"),
+  "Social component for now: cultural places only"
+)
+p_social
+```
+
+### Education, civic, and CCE
+
+This is the CCE current status for the updated framework: social from cultural places for now, then CCE as the average of education, civic, and social for 2020 to 2024!!
+
+```{r plot_components_and_cce}
+p_education <- plot_status_series(
+  add_index(
+    cce_status %>% filter(!is.na(status_education)),
+    "status_education"
+  ),
+  "Educational component"
+)
+p_education
+
+p_civic <- plot_status_series(
+  add_index(
+    cce_status %>% filter(!is.na(status_civic)),
+    "status_civic"
+  ),
+  "Civic component"
+)
+p_civic
+
+p_cce <- plot_ly(
+  cce_status %>% filter(!is.na(status_cce)),
+  x = ~year,
+  y = ~status_cce,
+  color = ~factor(region_name, levels = names(region_colors)),
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_cce,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "CCE current status: average of education, civic, and social",
+    xaxis = list(title = "Year", dtick = 1),
+    yaxis = list(title = "Status (0 to 100)", range = c(0, 105)),
+    legend = list(title = list(text = "Region"))
+  )
+p_cce
+```
