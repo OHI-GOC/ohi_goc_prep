@@ -1,0 +1,2464 @@
+---
+title: "OHI GoC: CCE civic participation indicators"
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    number-sections: false
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+editor_options: 
+  chunk_output_type: console
+---
+
+# CCE civic component: participation indicators before status scoring
+
+In this script I evaluate municipal citizen participation indicators from every available CNGMD edition, for the Gulf of California municipalities used in the education component. I stop before rescaling and before forming a current status score.
+
+The indicators are:
+
+1. Has participation spaces
+2. Number of spaces
+3. Permanent spaces
+4. Higher incidence spaces
+5. Environment or ecology spaces
+6. Coastal or fisheries names
+
+I keep each indicator in its own units, and I also express it per capita with CONAPO population for the reference year.
+
+A later status score can use these evaluated series. This script does not rescale them to 0 to 100.
+
+## How I build the indicators
+
+1. I take the Gulf municipalities from the same municipality to region table used for education. Each mapped municipality keeps its `rgn_id` and its `directly_coastal` flag.
+2. I read each CNGMD edition with the fields that exist in that year. The questionnaire changed, so some indicators can be measured only in later editions. When an indicator was not asked, the value stays missing.
+3. I join municipal values to CONAPO population for the reference year. I also divide count indicators by population and express them per 100,000 people.
+4. I add the municipal counts for each region, then divide by the population of the municipalities that belong to the region.
+5. I search coastal or fisheries names in the free text space name, which exists in the 2023 and 2025 editions. I save the matching names for review.
+
+## Things to keep in mind
+
+1. CNGMD 2011 and 2013 record whether participation organs or mechanisms existed, and which topics they covered. They do not list individual spaces, permanence, incidence, or names.
+2. CNGMD 2015, 2017, and 2019 record topics and counts of citizen organs. Organ counts are the closest available measure of the number of spaces in those years. They are not the same unit as the later lists of named spaces.
+3. Permanent spaces and higher incidence spaces start in CNGMD 2021. Space names start in CNGMD 2023.
+4. Environment topics use the code for that edition: environment and ecology together from 2017 onward, and separate environment and ecology topics in 2011, 2013, and 2015.
+5. A per capita value for a municipality with a small population can be large even when the raw count is small. Regional per capita values are the more stable comparison.
+6. Name matching is a first pass. Street names, neighborhood names, and place names can match a coastal word, so I review the saved name list before the indicator is used in a score.
+
+```{r setup}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(stringr)
+library(tibble)
+library(plotly)
+library(stringi)
+library(knitr)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+```{r paths}
+# I read the downloaded CNGMD citizen participation packages from the shared folder
+# when that folder is mounted, and from the local copy when it is not
+shared_cngmd <- "/home/shares/ohi/OHI_GOC/_raw_data/CNGMD/citizen_participation"
+local_cngmd <- file.path("citizen_participation")
+if (!dir.exists(local_cngmd)) {
+  local_cngmd <- file.path("civic_component", "citizen_participation")
+}
+raw_dir <- if (dir.exists(shared_cngmd) && length(list.dirs(shared_cngmd, recursive = FALSE)) > 0) {
+  shared_cngmd
+} else {
+  local_cngmd
+}
+
+# CONAPO population projections
+conapo_candidates <- c(
+  "/home/shares/ohi/OHI_GOC/_raw_data/CONAPO_demographic_indicators/d2026/pobproy_ggrupos.csv",
+  "/Users/manos/Documents/Cursor/ss_brainstorming/CONAPO_demographic_indicators/d2026/pobproy_ggrupos.csv",
+  "/Users/manos/Documents/Cursor/social_pressures_and_resiliences/pobproy_ggrupos.csv"
+)
+conapo_path <- conapo_candidates[file.exists(conapo_candidates)][1]
+
+# municipality to region table used by the education component
+mun_candidates <- c(
+  "/home/shares/ohi/OHI_GOC/spatial/municipality_to_rgnid/municipality_to_rgnid_update.csv",
+  "/Users/manos/Documents/Cursor/social_pressures_and_resiliences/municipality_to_rgnid_update.csv",
+  "/Users/manos/Documents/1_local_OHI_GOC/spatial/municipality_to_rgnid_update.csv"
+)
+mun_path <- mun_candidates[file.exists(mun_candidates)][1]
+
+# I save the exploration tables here, because they are not scores yet
+int_dir <- path.expand("~/SP/v2026/CCE/updated_framework/civic/int")
+dir.create(int_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r constants}
+per_people <- 100000
+
+region_labels <- c(
+  Region_1 = "Western Upper Gulf",
+  Region_2 = "Western Midriff Islands",
+  Region_3 = "Western Central Gulf",
+  Region_4 = "Western Southern Gulf",
+  Region_5 = "Eastern Upper Gulf",
+  Region_6 = "Eastern Midriff Islands",
+  Region_7 = "Southern Sonora Coast",
+  Region_8 = "Sinaloa Coast",
+  Region_9 = "Southeastern Gulf"
+)
+
+region_colors <- c(
+  "Western Upper Gulf" = "#C03729",
+  "Western Midriff Islands" = "#E68C7C",
+  "Western Central Gulf" = "#FC8F24",
+  "Western Southern Gulf" = "#DCAA38",
+  "Eastern Upper Gulf" = "#CBD2A0",
+  "Eastern Midriff Islands" = "#98A25A",
+  "Southern Sonora Coast" = "#747428",
+  "Sinaloa Coast" = "#627391",
+  "Southeastern Gulf" = "#8D61A9",
+  "INDEX" = "#111111"
+)
+
+# I match these coastal and fisheries words against accent free lowercase space names
+# word boundaries keep short words from matching inside unrelated names
+coastal_name_pattern <- paste(
+  c(
+    "\\bplayas?\\b",
+    "\\bpesca\\b",
+    "\\bpesca[s]?\\b",
+    "\\bpesquer[oa]s?\\b",
+    "\\bpescador(es|a|as)?\\b",
+    "\\bacuacultura\\b",
+    "\\bacuicolas?\\b",
+    "\\bacuicultura\\b",
+    "\\blitoral(es)?\\b",
+    "\\bcostas?\\b",
+    "\\bcoster[oa]s?\\b",
+    "\\bmanglares?\\b",
+    "\\barrecifes?\\b",
+    "\\bmarin[oa]s?\\b",
+    "\\bmaritim[oa]s?\\b",
+    "\\bgolfo\\b",
+    "\\bcamaron(es|era|eras)?\\b",
+    "\\bcamaronicultura\\b",
+    "\\besteros?\\b",
+    "\\bbahias?\\b",
+    "\\boceanos?\\b",
+    "\\boceanic[oa]s?\\b",
+    "limpieza de playas",
+    "\\bmuelles?\\b",
+    "\\bmalecon(es)?\\b"
+  ),
+  collapse = "|"
+)
+
+fisheries_name_pattern <- paste(
+  c(
+    "\\bpesca\\b",
+    "\\bpesquer[oa]s?\\b",
+    "\\bpescador(es|a|as)?\\b",
+    "\\bacuacultura\\b",
+    "\\bacuicolas?\\b",
+    "\\bacuicultura\\b",
+    "\\blitoral(es)?\\b",
+    "\\bcamaron(es|era|eras)?\\b",
+    "\\bcamaronicultura\\b",
+    "limpieza de playas"
+  ),
+  collapse = "|"
+)
+```
+
+## 1. Gulf municipalities and regions
+
+```{r gulf_municipalities}
+gulf_municipalities <- read_csv(mun_path, show_col_types = FALSE) %>%
+  transmute(
+    cvegeo = sprintf("%02d%03d", as.integer(E03), as.integer(E04)),
+    cve_ent = sprintf("%02d", as.integer(E03)),
+    municipio = str_squish(municipio),
+    estado = str_squish(estado),
+    rgn_id = as.character(rgn_id),
+    directly_coastal = directly_coastal == "Y"
+  ) %>%
+  # I drop Mexicali because its participation record belongs mainly to the border city
+  filter(cvegeo != "02002")
+
+gulf_municipalities %>%
+  count(rgn_id, estado, directly_coastal, name = "n_municipalities") %>%
+  arrange(rgn_id, estado)
+```
+
+## 2. Population from CONAPO
+
+```{r population}
+conapo_raw <- read_csv(conapo_path, show_col_types = FALSE)
+
+# CLAVE is the municipality code, and I pad it to 5 digits so it matches cvegeo
+# I add the sex groups together to get one population for each municipality and year
+municipal_population <- conapo_raw %>%
+  mutate(cvegeo = str_pad(as.character(CLAVE), width = 5, pad = "0")) %>%
+  group_by(cvegeo, year = as.integer(ANO)) %>%
+  summarise(population = sum(POB_TOTAL), .groups = "drop")
+
+gulf_municipalities %>%
+  filter(!cvegeo %in% municipal_population$cvegeo) %>%
+  select(cvegeo, municipio, estado, rgn_id)
+```
+
+## 3. Read each edition
+
+Reference years follow the period described in each table. CNGMD 2011 describes organs and mechanisms at the time of the questionnaire, so its reference year is 2011.
+
+### CNGMD 2011
+
+```{r indicators_2011}
+answers_2011 <- read_csv(
+  file.path(raw_dir, "apmd_participacion_cngmd2011_csv", "conjunto_de_datos", "par_ciud.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x))
+
+topics_2011 <- read_csv(
+  file.path(raw_dir, "apmd_participacion_cngmd2011_csv", "conjunto_de_datos", "tep_pciu.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x)) %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubi_geo)), width = 5, pad = "0"),
+    tem = str_squish(tem_pciu)
+  )
+
+# the yes or no answer sits on one row, and the other rows of the same municipality leave it blank
+answers_2011 <- answers_2011 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubi_geo)), width = 5, pad = "0"),
+    answer = str_squish(cu_orpar)
+  ) %>%
+  filter(answer != "") %>%
+  distinct(cvegeo, .keep_all = TRUE)
+
+# topics 15 and 16 are environment and ecology in this edition
+environment_2011 <- topics_2011 %>%
+  filter(tem %in% c("15", "16")) %>%
+  count(cvegeo, name = "n_environment")
+
+indicators_2011 <- answers_2011 %>%
+  left_join(environment_2011, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2011L,
+    year = 2011L,
+    has_spaces = case_when(
+      answer == "1" ~ 1,
+      answer == "2" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = NA_real_,
+    n_permanent = NA_real_,
+    n_higher_incidence = NA_real_,
+    n_environment = coalesce(as.numeric(n_environment), 0),
+    # I treat an environment or ecology topic as presence of environment participation
+    has_environment = if_else(is.na(has_spaces), NA_real_, as.numeric(n_environment > 0)),
+    n_coastal_names = NA_real_,
+    n_marine_environment = NA_real_,
+    environment_unit = "environment or ecology topics present",
+    spaces_unit = "not recorded"
+  )
+
+indicators_2011
+```
+
+### CNGMD 2013
+
+```{r indicators_2013}
+raw_2013 <- read_csv(
+  file.path(raw_dir, "participacion_ciudadana_cngmd2013", "conjunto_de_datos", "par_ciud.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x))
+
+# structure 2640 is the yes or no answer for participation organs and mechanisms
+answers_2013 <- raw_2013 %>%
+  filter(estructu == "2640") %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0"),
+    answer = str_squish(cu_orpar)
+  ) %>%
+  distinct(cvegeo, .keep_all = TRUE)
+
+# structure 2643 lists the topics, and 15 and 16 are environment and ecology
+environment_2013 <- raw_2013 %>%
+  filter(estructu == "2643", str_squish(tem_pciu) %in% c("15", "16")) %>%
+  transmute(cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0")) %>%
+  count(cvegeo, name = "n_environment")
+
+indicators_2013 <- answers_2013 %>%
+  left_join(environment_2013, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2013L,
+    year = 2013L,
+    has_spaces = case_when(
+      answer == "1" ~ 1,
+      answer == "2" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = NA_real_,
+    n_permanent = NA_real_,
+    n_higher_incidence = NA_real_,
+    n_environment = coalesce(as.numeric(n_environment), 0),
+    has_environment = if_else(is.na(has_spaces), NA_real_, as.numeric(n_environment > 0)),
+    n_coastal_names = NA_real_,
+    n_marine_environment = NA_real_,
+    environment_unit = "environment or ecology topics present",
+    spaces_unit = "not recorded"
+  )
+
+indicators_2013
+```
+
+### CNGMD 2015
+
+```{r indicators_2015}
+raw_2015 <- read_csv(
+  file.path(raw_dir, "participacion_cuidadana_cngmd2015_dbf", "conjunto_de_datos", "par_ciud.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x))
+
+# structure 280100 is whether spaces for participation were opened in 2014
+answers_2015 <- raw_2015 %>%
+  filter(estructu == "280100") %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0"),
+    answer = str_squish(exi_part)
+  ) %>%
+  distinct(cvegeo, .keep_all = TRUE)
+
+# the organ total is stored on the topic row where organs exist
+# I keep the maximum for each municipality and topic in case the total is repeated
+organs_2015 <- raw_2015 %>%
+  filter(estructu == "280102", str_squish(cu_orpar) == "1") %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0"),
+    tem = str_squish(tem_pciu),
+    n_text = str_squish(as.character(tt_organ))
+  ) %>%
+  mutate(
+    n_text = if_else(n_text %in% c("", "NA", "NSS", "ND", "NP", "NULL", "NS"), NA_character_, n_text),
+    n = suppressWarnings(as.numeric(n_text))
+  ) %>%
+  filter(!is.na(n)) %>%
+  group_by(cvegeo, tem) %>%
+  summarise(n = max(n), .groups = "drop")
+
+spaces_2015 <- organs_2015 %>%
+  group_by(cvegeo) %>%
+  summarise(n_spaces = sum(n), .groups = "drop")
+
+# topics 14 and 15 are environment and ecology in this edition
+environment_2015 <- organs_2015 %>%
+  filter(tem %in% c("14", "15")) %>%
+  group_by(cvegeo) %>%
+  summarise(n_environment = sum(n), .groups = "drop")
+
+environment_topics_2015 <- raw_2015 %>%
+  filter(
+    estructu == "280101",
+    str_squish(exi_epar) == "1",
+    str_squish(tem_pciu) %in% c("14", "15")
+  ) %>%
+  transmute(cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0")) %>%
+  count(cvegeo, name = "n_environment_topics")
+
+indicators_2015 <- answers_2015 %>%
+  left_join(spaces_2015, by = "cvegeo") %>%
+  left_join(environment_2015, by = "cvegeo") %>%
+  left_join(environment_topics_2015, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2015L,
+    year = 2014L,
+    has_spaces = case_when(
+      answer == "1" ~ 1,
+      answer == "2" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(n_spaces, 0),
+      TRUE ~ NA_real_
+    ),
+    n_permanent = NA_real_,
+    n_higher_incidence = NA_real_,
+    n_environment = case_when(
+      is.na(has_spaces) ~ NA_real_,
+      has_spaces == 0 ~ 0,
+      TRUE ~ coalesce(n_environment, 0)
+    ),
+    n_environment_topics = coalesce(as.numeric(n_environment_topics), 0),
+    # presence follows the opened topic, because a topic can be open without a recorded organ count
+    has_environment = if_else(
+      is.na(has_spaces),
+      NA_real_,
+      as.numeric(n_environment_topics > 0)
+    ),
+    n_coastal_names = NA_real_,
+    n_marine_environment = NA_real_,
+    environment_unit = "citizen organs on environment or ecology topics",
+    spaces_unit = "citizen organs"
+  ) %>%
+  select(-n_environment_topics)
+
+indicators_2015
+```
+
+### CNGMD 2017
+
+```{r indicators_2017}
+topics_2017 <- read_csv(
+  file.path(raw_dir, "participacion_ciudada_cngmd2017_csv", "conjunto_de_datos", "cons_ciu.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x)) %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0"),
+    tem = str_squish(tem_pciu),
+    answer = str_squish(nd_nsnn1)
+  )
+
+organs_2017 <- read_csv(
+  file.path(raw_dir, "participacion_ciudada_cngmd2017_csv", "conjunto_de_datos", "cons_org.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x))
+
+# a municipality has participation when at least one topic was opened
+status_2017 <- topics_2017 %>%
+  group_by(cvegeo) %>%
+  summarise(
+    any_yes = any(answer == "1"),
+    any_known = any(answer %in% c("0", "1", "2")),
+    .groups = "drop"
+  )
+
+organ_counts_2017 <- organs_2017 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0"),
+    tem = str_squish(tem_pciu),
+    exists = str_squish(nd_nsnn1) == "1",
+    n_text = str_squish(as.character(totalca1))
+  ) %>%
+  mutate(
+    n_text = if_else(n_text %in% c("", "NA", "NSS", "ND", "NP", "NULL", "NS"), NA_character_, n_text),
+    n = suppressWarnings(as.numeric(n_text))
+  ) %>%
+  filter(exists, !is.na(n))
+
+spaces_2017 <- organ_counts_2017 %>%
+  group_by(cvegeo) %>%
+  summarise(n_spaces = sum(n), .groups = "drop")
+
+# topic 14 is environment and ecology in this edition
+environment_2017 <- organ_counts_2017 %>%
+  filter(tem == "14") %>%
+  group_by(cvegeo) %>%
+  summarise(n_environment = sum(n), .groups = "drop")
+
+environment_topics_2017 <- topics_2017 %>%
+  filter(tem == "14", answer == "1") %>%
+  count(cvegeo, name = "n_environment_topics")
+
+indicators_2017 <- status_2017 %>%
+  left_join(spaces_2017, by = "cvegeo") %>%
+  left_join(environment_2017, by = "cvegeo") %>%
+  left_join(environment_topics_2017, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2017L,
+    year = 2016L,
+    has_spaces = case_when(
+      any_yes ~ 1,
+      any_known ~ 0,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(n_spaces, 0),
+      TRUE ~ NA_real_
+    ),
+    n_permanent = NA_real_,
+    n_higher_incidence = NA_real_,
+    n_environment = case_when(
+      is.na(has_spaces) ~ NA_real_,
+      TRUE ~ coalesce(n_environment, 0)
+    ),
+    n_environment_topics = coalesce(as.numeric(n_environment_topics), 0),
+    has_environment = if_else(
+      is.na(has_spaces),
+      NA_real_,
+      as.numeric(n_environment_topics > 0)
+    ),
+    n_coastal_names = NA_real_,
+    n_marine_environment = NA_real_,
+    environment_unit = "citizen organs on the environment and ecology topic",
+    spaces_unit = "citizen organs"
+  ) %>%
+  select(-n_environment_topics)
+
+indicators_2017
+```
+
+### CNGMD 2019
+
+```{r indicators_2019}
+topics_2019 <- read_csv(
+  file.path(raw_dir, "participacion_ciudada_cngmd2019_csv", "conjunto_de_datos", "cons_ciu_cngmd2019.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x)) %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0"),
+    tem = str_squish(tem_pciu),
+    answer = str_squish(re_nsnn1)
+  )
+
+organs_2019 <- read_csv(
+  file.path(raw_dir, "participacion_ciudada_cngmd2019_csv", "conjunto_de_datos", "cons_org_cngmd2019.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x))
+
+status_2019 <- topics_2019 %>%
+  group_by(cvegeo) %>%
+  summarise(
+    any_yes = any(answer == "1"),
+    any_known = any(answer %in% c("0", "1", "2")),
+    .groups = "drop"
+  )
+
+organ_counts_2019 <- organs_2019 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubic_geo)), width = 5, pad = "0"),
+    tem = str_squish(tem_pciu),
+    exists = str_squish(re_nsnn1) == "1",
+    n_text = str_squish(as.character(totalca1))
+  ) %>%
+  mutate(
+    n_text = if_else(n_text %in% c("", "NA", "NSS", "ND", "NP", "NULL", "NS"), NA_character_, n_text),
+    n = suppressWarnings(as.numeric(n_text))
+  ) %>%
+  filter(exists, !is.na(n))
+
+spaces_2019 <- organ_counts_2019 %>%
+  group_by(cvegeo) %>%
+  summarise(n_spaces = sum(n), .groups = "drop")
+
+environment_2019 <- organ_counts_2019 %>%
+  filter(tem == "14") %>%
+  group_by(cvegeo) %>%
+  summarise(n_environment = sum(n), .groups = "drop")
+
+environment_topics_2019 <- topics_2019 %>%
+  filter(tem == "14", answer == "1") %>%
+  count(cvegeo, name = "n_environment_topics")
+
+indicators_2019 <- status_2019 %>%
+  left_join(spaces_2019, by = "cvegeo") %>%
+  left_join(environment_2019, by = "cvegeo") %>%
+  left_join(environment_topics_2019, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2019L,
+    year = 2018L,
+    has_spaces = case_when(
+      any_yes ~ 1,
+      any_known ~ 0,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(n_spaces, 0),
+      TRUE ~ NA_real_
+    ),
+    n_permanent = NA_real_,
+    n_higher_incidence = NA_real_,
+    n_environment = case_when(
+      is.na(has_spaces) ~ NA_real_,
+      TRUE ~ coalesce(n_environment, 0)
+    ),
+    n_environment_topics = coalesce(as.numeric(n_environment_topics), 0),
+    has_environment = if_else(
+      is.na(has_spaces),
+      NA_real_,
+      as.numeric(n_environment_topics > 0)
+    ),
+    n_coastal_names = NA_real_,
+    n_marine_environment = NA_real_,
+    environment_unit = "citizen organs on the environment and ecology topic",
+    spaces_unit = "citizen organs"
+  ) %>%
+  select(-n_environment_topics)
+
+indicators_2019
+```
+
+### CNGMD 2021
+
+```{r indicators_2021}
+opened_2021 <- read_csv(
+  file.path(raw_dir, "participa_ciudadana_cngmd2021_csv", "conjunto_de_datos", "m2s8p1_cngmd2021.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x)) %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubicageo_c)), width = 5, pad = "0"),
+    answer = str_squish(rensnn1)
+  )
+
+# I keep listed spaces and drop placeholder rows coded as missing or not applicable
+spaces_2021 <- read_csv(
+  file.path(raw_dir, "participa_ciudadana_cngmd2021_csv", "conjunto_de_datos", "m2s8p2_cngmd2021.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x)) %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubicageo_c)), width = 5, pad = "0"),
+    channel = str_squish(canalpar_b),
+    topic = str_squish(temaaten_b),
+    temporal = str_squish(temporal_b),
+    incidence = str_squish(nivincid_b)
+  ) %>%
+  filter(!channel %in% c("", "0", "97", "98", "96"))
+
+# incidence 3, 4, and 5 are deliberation, shared management, and oversight
+# topic 19 is environment and ecology in this edition
+# permanence 1 means the space is permanent
+counted_2021 <- spaces_2021 %>%
+  group_by(cvegeo) %>%
+  summarise(
+    n_spaces = n(),
+    n_permanent = sum(temporal == "1"),
+    n_higher_incidence = sum(incidence %in% c("3", "4", "5")),
+    n_environment = sum(topic == "19"),
+    .groups = "drop"
+  )
+
+indicators_2021 <- opened_2021 %>%
+  left_join(counted_2021, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2021L,
+    year = 2020L,
+    has_spaces = case_when(
+      answer == "1" ~ 1,
+      answer %in% c("2", "0") ~ 0,
+      coalesce(n_spaces, 0) > 0 ~ 1,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_spaces), 0),
+      TRUE ~ NA_real_
+    ),
+    n_permanent = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_permanent), 0),
+      TRUE ~ NA_real_
+    ),
+    n_higher_incidence = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_higher_incidence), 0),
+      TRUE ~ NA_real_
+    ),
+    n_environment = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_environment), 0),
+      TRUE ~ NA_real_
+    ),
+    has_environment = if_else(is.na(n_environment), NA_real_, as.numeric(n_environment > 0)),
+    n_coastal_names = NA_real_,
+    n_marine_environment = NA_real_,
+    environment_unit = "participation spaces on medio ambiente y ecología",
+    spaces_unit = "listed participation spaces"
+  )
+
+indicators_2021
+```
+
+### CNGMD 2023
+
+```{r indicators_2023}
+spaces_2023 <- read_csv(
+  file.path(raw_dir, "participa_ciudadana_cngmd2023_csv", "conjunto_de_datos", "m2s6p2_cngmd2023.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x))
+
+listed_2023 <- spaces_2023 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubicageo_f)), width = 5, pad = "0"),
+    space_name = nombre1,
+    channel = str_squish(canalpar_d),
+    topic = str_squish(temadmin_a),
+    temporal = str_squish(temporal_c),
+    # a space has higher incidence when deliberation, shared management, or oversight is marked
+    higher = str_squish(nincid3) == "1" | str_squish(nincid4) == "1" | str_squish(nincid5) == "1",
+    environment = topic == "26"
+  ) %>%
+  filter(!channel %in% c("", "0", "97", "98", "96"))
+
+# I remove the municipality name before matching, so a body named after Bahia de Banderas
+# is not counted only because the municipality name contains a coastal word
+listed_2023 <- listed_2023 %>%
+  left_join(gulf_municipalities %>% select(cvegeo, municipio), by = "cvegeo") %>%
+  mutate(
+    name_clean = str_to_lower(stri_trans_general(coalesce(space_name, ""), "Latin-ASCII")),
+    municipio_clean = str_to_lower(stri_trans_general(coalesce(municipio, ""), "Latin-ASCII")),
+    name_for_match = if_else(
+      municipio_clean == "",
+      name_clean,
+      str_squish(str_replace_all(name_clean, fixed(municipio_clean), " "))
+    ),
+    coastal = str_detect(name_for_match, coastal_name_pattern),
+    fisheries = str_detect(name_for_match, fisheries_name_pattern)
+  )
+
+counted_2023 <- listed_2023 %>%
+  group_by(cvegeo) %>%
+  summarise(
+    n_spaces = n(),
+    n_permanent = sum(temporal == "1"),
+    n_higher_incidence = sum(higher),
+    n_environment = sum(environment),
+    n_coastal_names = sum(coastal),
+    n_marine_environment = sum(coastal & environment),
+    .groups = "drop"
+  )
+
+opened_2023 <- read_csv(
+  file.path(raw_dir, "participa_ciudadana_cngmd2023_csv", "conjunto_de_datos", "m2s6p1_cngmd2023.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x)) %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubicageo_f)), width = 5, pad = "0"),
+    answer = str_squish(rnsnni1)
+  )
+
+indicators_2023 <- opened_2023 %>%
+  left_join(counted_2023, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2023L,
+    year = 2022L,
+    has_spaces = case_when(
+      answer == "1" ~ 1,
+      answer %in% c("2", "0") ~ 0,
+      coalesce(n_spaces, 0) > 0 ~ 1,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_spaces), 0),
+      TRUE ~ NA_real_
+    ),
+    n_permanent = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_permanent), 0),
+      TRUE ~ NA_real_
+    ),
+    n_higher_incidence = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_higher_incidence), 0),
+      TRUE ~ NA_real_
+    ),
+    n_environment = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_environment), 0),
+      TRUE ~ NA_real_
+    ),
+    has_environment = if_else(is.na(n_environment), NA_real_, as.numeric(n_environment > 0)),
+    n_coastal_names = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_coastal_names), 0),
+      TRUE ~ NA_real_
+    ),
+    n_marine_environment = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_marine_environment), 0),
+      TRUE ~ NA_real_
+    ),
+    environment_unit = "participation spaces on medio ambiente y ecología",
+    spaces_unit = "listed participation spaces"
+  )
+
+matches_2023 <- listed_2023 %>%
+  mutate(
+    match_kind = case_when(
+      fisheries ~ "fisheries, aquaculture, or shoreline care",
+      coastal ~ "coastal place or feature word",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(coastal, !is.na(municipio)) %>%
+  transmute(
+    edition = 2023L,
+    year = 2022L,
+    cvegeo,
+    space_name,
+    topic,
+    environment,
+    fisheries,
+    match_kind
+  )
+
+indicators_2023
+```
+
+### CNGMD 2025
+
+```{r indicators_2025}
+spaces_2025 <- read_csv(
+  file.path(raw_dir, "conjunto_de_datos_particip_ciudadana_cngmd2025_csv", "conjunto_de_datos", "m2s6p1_cngmd2025.csv"),
+  col_types = cols(.default = "c"),
+  show_col_types = FALSE,
+  locale = locale(encoding = "UTF-8")
+) %>%
+  rename_with(~ str_to_lower(.x))
+
+listed_2025 <- spaces_2025 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(cvegeo)), width = 5, pad = "0"),
+    space_name = nombre1,
+    channel = str_squish(canalpar_d),
+    topic = str_squish(temadmin_g),
+    temporal = str_squish(temporal_c),
+    # incidence 4, 5, and 6 are deliberation, shared management, and oversight in this edition
+    higher = str_squish(nivein4) == "1" | str_squish(nivein5) == "1" | str_squish(nivein6) == "1",
+    environment = topic == "26"
+  ) %>%
+  filter(!channel %in% c("", "0", "97", "98", "96"))
+
+listed_2025 <- listed_2025 %>%
+  left_join(gulf_municipalities %>% select(cvegeo, municipio), by = "cvegeo") %>%
+  mutate(
+    name_clean = str_to_lower(stri_trans_general(coalesce(space_name, ""), "Latin-ASCII")),
+    municipio_clean = str_to_lower(stri_trans_general(coalesce(municipio, ""), "Latin-ASCII")),
+    name_for_match = if_else(
+      municipio_clean == "",
+      name_clean,
+      str_squish(str_replace_all(name_clean, fixed(municipio_clean), " "))
+    ),
+    coastal = str_detect(name_for_match, coastal_name_pattern),
+    fisheries = str_detect(name_for_match, fisheries_name_pattern)
+  )
+
+counted_2025 <- listed_2025 %>%
+  group_by(cvegeo) %>%
+  summarise(
+    n_spaces = n(),
+    n_permanent = sum(temporal == "1"),
+    n_higher_incidence = sum(higher),
+    n_environment = sum(environment),
+    n_coastal_names = sum(coastal),
+    n_marine_environment = sum(coastal & environment),
+    .groups = "drop"
+  )
+
+# a municipality with at least one listed space is marked as having spaces
+opened_2025 <- listed_2025 %>%
+  distinct(cvegeo) %>%
+  mutate(answer = "1")
+
+# municipalities with only placeholder rows still need a zero
+placeholders_2025 <- spaces_2025 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(cvegeo)), width = 5, pad = "0"),
+    channel = str_squish(canalpar_d)
+  ) %>%
+  distinct(cvegeo) %>%
+  anti_join(opened_2025, by = "cvegeo") %>%
+  mutate(answer = "2")
+
+opened_2025 <- bind_rows(opened_2025, placeholders_2025)
+
+indicators_2025 <- opened_2025 %>%
+  left_join(counted_2025, by = "cvegeo") %>%
+  transmute(
+    cvegeo,
+    edition = 2025L,
+    year = 2024L,
+    has_spaces = case_when(
+      answer == "1" ~ 1,
+      answer %in% c("2", "0") ~ 0,
+      coalesce(n_spaces, 0) > 0 ~ 1,
+      TRUE ~ NA_real_
+    ),
+    n_spaces = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_spaces), 0),
+      TRUE ~ NA_real_
+    ),
+    n_permanent = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_permanent), 0),
+      TRUE ~ NA_real_
+    ),
+    n_higher_incidence = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_higher_incidence), 0),
+      TRUE ~ NA_real_
+    ),
+    n_environment = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_environment), 0),
+      TRUE ~ NA_real_
+    ),
+    has_environment = if_else(is.na(n_environment), NA_real_, as.numeric(n_environment > 0)),
+    n_coastal_names = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_coastal_names), 0),
+      TRUE ~ NA_real_
+    ),
+    n_marine_environment = case_when(
+      has_spaces == 0 ~ 0,
+      has_spaces == 1 ~ coalesce(as.numeric(n_marine_environment), 0),
+      TRUE ~ NA_real_
+    ),
+    environment_unit = "participation spaces on medio ambiente y ecología",
+    spaces_unit = "listed participation spaces"
+  )
+
+matches_2025 <- listed_2025 %>%
+  mutate(
+    match_kind = case_when(
+      fisheries ~ "fisheries, aquaculture, or shoreline care",
+      coastal ~ "coastal place or feature word",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(coastal, !is.na(municipio)) %>%
+  transmute(
+    edition = 2025L,
+    year = 2024L,
+    cvegeo,
+    space_name,
+    topic,
+    environment,
+    fisheries,
+    match_kind
+  )
+
+indicators_2025
+```
+
+## 4. Join the years and keep the mapped municipalities
+
+```{r join_years}
+municipal_all <- bind_rows(
+  indicators_2011,
+  indicators_2013,
+  indicators_2015,
+  indicators_2017,
+  indicators_2019,
+  indicators_2021,
+  indicators_2023,
+  indicators_2025
+)
+
+coastal_name_matches <- bind_rows(matches_2023, matches_2025) %>%
+  inner_join(gulf_municipalities, by = "cvegeo") %>%
+  arrange(year, rgn_id, municipio, space_name)
+
+editions <- tibble(
+  edition = c(2011L, 2013L, 2015L, 2017L, 2019L, 2021L, 2023L, 2025L)
+)
+
+# a mapped municipality with no census row in that edition stays missing
+municipal_indicators <- gulf_municipalities %>%
+  crossing(editions) %>%
+  left_join(municipal_all, by = c("cvegeo", "edition")) %>%
+  left_join(municipal_population, by = c("cvegeo", "year"))
+
+municipal_indicators %>%
+  count(edition, year, has_row = !is.na(year))
+```
+
+## 5. Municipal indicators, alone and per capita
+
+```{r municipal_per_capita}
+municipal_indicators <- municipal_indicators %>%
+  mutate(
+    region_name = unname(region_labels[rgn_id]),
+    has_spaces_per_100k = if_else(
+      !is.na(has_spaces) & !is.na(population) & population > 0,
+      has_spaces / population * per_people,
+      NA_real_
+    ),
+    n_spaces_per_100k = if_else(
+      !is.na(n_spaces) & !is.na(population) & population > 0,
+      n_spaces / population * per_people,
+      NA_real_
+    ),
+    n_permanent_per_100k = if_else(
+      !is.na(n_permanent) & !is.na(population) & population > 0,
+      n_permanent / population * per_people,
+      NA_real_
+    ),
+    n_higher_incidence_per_100k = if_else(
+      !is.na(n_higher_incidence) & !is.na(population) & population > 0,
+      n_higher_incidence / population * per_people,
+      NA_real_
+    ),
+    n_environment_per_100k = if_else(
+      !is.na(n_environment) & !is.na(population) & population > 0,
+      n_environment / population * per_people,
+      NA_real_
+    ),
+    n_coastal_names_per_100k = if_else(
+      !is.na(n_coastal_names) & !is.na(population) & population > 0,
+      n_coastal_names / population * per_people,
+      NA_real_
+    ),
+    n_marine_environment_per_100k = if_else(
+      !is.na(n_marine_environment) & !is.na(population) & population > 0,
+      n_marine_environment / population * per_people,
+      NA_real_
+    )
+  )
+
+municipal_indicators %>%
+  filter(year == max(year, na.rm = TRUE)) %>%
+  select(
+    municipio, rgn_id, directly_coastal, population,
+    has_spaces, n_spaces, n_permanent, n_higher_incidence,
+    n_environment, n_coastal_names, n_marine_environment,
+    n_spaces_per_100k, n_environment_per_100k, n_coastal_names_per_100k
+  ) %>%
+  arrange(rgn_id, municipio)
+```
+
+## 6. Regional indicators, alone and per capita
+
+```{r regional_indicators}
+regional_indicators <- municipal_indicators %>%
+  filter(!is.na(year)) %>%
+  group_by(rgn_id, region_name, edition, year) %>%
+  summarise(
+    n_municipalities = n(),
+    n_municipalities_reported = sum(!is.na(has_spaces)),
+    n_directly_coastal = sum(directly_coastal),
+    population = sum(population, na.rm = TRUE),
+    population_reported = sum(population[!is.na(has_spaces)], na.rm = TRUE),
+    municipalities_with_spaces = sum(has_spaces, na.rm = TRUE),
+    share_with_spaces = if_else(
+      n_municipalities_reported > 0,
+      municipalities_with_spaces / n_municipalities_reported,
+      NA_real_
+    ),
+    population_with_spaces = sum(population[has_spaces == 1], na.rm = TRUE),
+    share_population_with_spaces = if_else(
+      population_reported > 0,
+      population_with_spaces / population_reported,
+      NA_real_
+    ),
+    municipalities_with_environment = sum(has_environment, na.rm = TRUE),
+    n_municipalities_environment_reported = sum(!is.na(has_environment)),
+    population_with_environment = sum(population[has_environment == 1], na.rm = TRUE),
+    population_environment_reported = sum(population[!is.na(has_environment)], na.rm = TRUE),
+    municipalities_with_permanent = sum(n_permanent > 0, na.rm = TRUE),
+    municipalities_with_higher_incidence = sum(n_higher_incidence > 0, na.rm = TRUE),
+    municipalities_with_environment_count = sum(n_environment > 0, na.rm = TRUE),
+    municipalities_with_coastal_names = sum(n_coastal_names > 0, na.rm = TRUE),
+    share_with_environment = if_else(
+      sum(!is.na(has_environment)) > 0,
+      municipalities_with_environment / sum(!is.na(has_environment)),
+      NA_real_
+    ),
+    # I use the population share as the population form of presence
+    share_population_with_environment = if_else(
+      sum(population[!is.na(has_environment)], na.rm = TRUE) > 0,
+      sum(population[has_environment == 1], na.rm = TRUE) /
+        sum(population[!is.na(has_environment)], na.rm = TRUE),
+      NA_real_
+    ),
+    n_spaces = if_else(all(is.na(n_spaces)), NA_real_, sum(n_spaces, na.rm = TRUE)),
+    n_permanent = if_else(all(is.na(n_permanent)), NA_real_, sum(n_permanent, na.rm = TRUE)),
+    n_higher_incidence = if_else(
+      all(is.na(n_higher_incidence)),
+      NA_real_,
+      sum(n_higher_incidence, na.rm = TRUE)
+    ),
+    n_environment = if_else(all(is.na(n_environment)), NA_real_, sum(n_environment, na.rm = TRUE)),
+    n_coastal_names = if_else(
+      all(is.na(n_coastal_names)),
+      NA_real_,
+      sum(n_coastal_names, na.rm = TRUE)
+    ),
+    n_marine_environment = if_else(
+      all(is.na(n_marine_environment)),
+      NA_real_,
+      sum(n_marine_environment, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    municipalities_with_spaces_per_100k = municipalities_with_spaces / population * per_people,
+    n_spaces_per_100k = n_spaces / population * per_people,
+    n_permanent_per_100k = n_permanent / population * per_people,
+    n_higher_incidence_per_100k = n_higher_incidence / population * per_people,
+    n_environment_per_100k = n_environment / population * per_people,
+    n_coastal_names_per_100k = n_coastal_names / population * per_people,
+    n_marine_environment_per_100k = n_marine_environment / population * per_people
+  )
+
+regional_indicators %>%
+  select(
+    year, region_name, share_with_spaces, n_spaces, n_spaces_per_100k,
+    n_environment, n_environment_per_100k, n_coastal_names, n_coastal_names_per_100k
+  ) %>%
+  arrange(year, region_name)
+```
+
+## 7. Evaluation of each indicator
+
+```{r evaluation_coverage}
+indicator_coverage <- municipal_indicators %>%
+  group_by(edition, year) %>%
+  summarise(
+    municipalities = n(),
+    reported = sum(!is.na(has_spaces)),
+    missing_population = sum(!is.na(has_spaces) & is.na(population)),
+    has_spaces_available = any(!is.na(has_spaces)),
+    n_spaces_available = any(!is.na(n_spaces)),
+    permanent_available = any(!is.na(n_permanent)),
+    higher_incidence_available = any(!is.na(n_higher_incidence)),
+    environment_available = any(!is.na(n_environment)),
+    coastal_names_available = any(!is.na(n_coastal_names)),
+    .groups = "drop"
+  )
+
+indicator_coverage
+```
+
+```{r evaluation_distribution}
+distribution_has_spaces <- municipal_indicators %>%
+  filter(!is.na(has_spaces)) %>%
+  group_by(edition, year) %>%
+  summarise(
+    indicator = "Has participation spaces",
+    municipalities = n(),
+    mean_value = mean(has_spaces),
+    median_value = median(has_spaces),
+    min_value = min(has_spaces),
+    max_value = max(has_spaces),
+    share_zero = mean(has_spaces == 0),
+    mean_per_100k = mean(has_spaces_per_100k, na.rm = TRUE),
+    median_per_100k = median(has_spaces_per_100k, na.rm = TRUE),
+    max_per_100k = max(has_spaces_per_100k, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+distribution_n_spaces <- municipal_indicators %>%
+  filter(!is.na(n_spaces)) %>%
+  group_by(edition, year) %>%
+  summarise(
+    indicator = "Number of spaces",
+    municipalities = n(),
+    mean_value = mean(n_spaces),
+    median_value = median(n_spaces),
+    min_value = min(n_spaces),
+    max_value = max(n_spaces),
+    share_zero = mean(n_spaces == 0),
+    mean_per_100k = mean(n_spaces_per_100k, na.rm = TRUE),
+    median_per_100k = median(n_spaces_per_100k, na.rm = TRUE),
+    max_per_100k = max(n_spaces_per_100k, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+distribution_permanent <- municipal_indicators %>%
+  filter(!is.na(n_permanent)) %>%
+  group_by(edition, year) %>%
+  summarise(
+    indicator = "Permanent spaces",
+    municipalities = n(),
+    mean_value = mean(n_permanent),
+    median_value = median(n_permanent),
+    min_value = min(n_permanent),
+    max_value = max(n_permanent),
+    share_zero = mean(n_permanent == 0),
+    mean_per_100k = mean(n_permanent_per_100k, na.rm = TRUE),
+    median_per_100k = median(n_permanent_per_100k, na.rm = TRUE),
+    max_per_100k = max(n_permanent_per_100k, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+distribution_higher_incidence <- municipal_indicators %>%
+  filter(!is.na(n_higher_incidence)) %>%
+  group_by(edition, year) %>%
+  summarise(
+    indicator = "Higher incidence spaces",
+    municipalities = n(),
+    mean_value = mean(n_higher_incidence),
+    median_value = median(n_higher_incidence),
+    min_value = min(n_higher_incidence),
+    max_value = max(n_higher_incidence),
+    share_zero = mean(n_higher_incidence == 0),
+    mean_per_100k = mean(n_higher_incidence_per_100k, na.rm = TRUE),
+    median_per_100k = median(n_higher_incidence_per_100k, na.rm = TRUE),
+    max_per_100k = max(n_higher_incidence_per_100k, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+distribution_environment <- municipal_indicators %>%
+  filter(!is.na(n_environment)) %>%
+  group_by(edition, year) %>%
+  summarise(
+    indicator = "Environment or ecology spaces",
+    municipalities = n(),
+    mean_value = mean(n_environment),
+    median_value = median(n_environment),
+    min_value = min(n_environment),
+    max_value = max(n_environment),
+    share_zero = mean(n_environment == 0),
+    mean_per_100k = mean(n_environment_per_100k, na.rm = TRUE),
+    median_per_100k = median(n_environment_per_100k, na.rm = TRUE),
+    max_per_100k = max(n_environment_per_100k, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+distribution_coastal_names <- municipal_indicators %>%
+  filter(!is.na(n_coastal_names)) %>%
+  group_by(edition, year) %>%
+  summarise(
+    indicator = "Coastal or fisheries names",
+    municipalities = n(),
+    mean_value = mean(n_coastal_names),
+    median_value = median(n_coastal_names),
+    min_value = min(n_coastal_names),
+    max_value = max(n_coastal_names),
+    share_zero = mean(n_coastal_names == 0),
+    mean_per_100k = mean(n_coastal_names_per_100k, na.rm = TRUE),
+    median_per_100k = median(n_coastal_names_per_100k, na.rm = TRUE),
+    max_per_100k = max(n_coastal_names_per_100k, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+distribution_marine_environment <- municipal_indicators %>%
+  filter(!is.na(n_marine_environment)) %>%
+  group_by(edition, year) %>%
+  summarise(
+    indicator = "Marine named environment spaces",
+    municipalities = n(),
+    mean_value = mean(n_marine_environment),
+    median_value = median(n_marine_environment),
+    min_value = min(n_marine_environment),
+    max_value = max(n_marine_environment),
+    share_zero = mean(n_marine_environment == 0),
+    mean_per_100k = mean(n_marine_environment_per_100k, na.rm = TRUE),
+    median_per_100k = median(n_marine_environment_per_100k, na.rm = TRUE),
+    max_per_100k = max(n_marine_environment_per_100k, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+municipal_distribution <- bind_rows(
+  distribution_has_spaces,
+  distribution_n_spaces,
+  distribution_permanent,
+  distribution_higher_incidence,
+  distribution_environment,
+  distribution_coastal_names,
+  distribution_marine_environment
+)
+
+municipal_distribution
+```
+
+```{r evaluation_rank_shift}
+# I compare the regional ranking of the raw value with the ranking after dividing by population
+rank_has_spaces <- regional_indicators %>%
+  filter(!is.na(share_with_spaces), !is.na(municipalities_with_spaces_per_100k)) %>%
+  group_by(year) %>%
+  summarise(
+    indicator = "Has participation spaces",
+    regions = n(),
+    rank_correlation = suppressWarnings(
+      cor(share_with_spaces, municipalities_with_spaces_per_100k, method = "spearman")
+    ),
+    .groups = "drop"
+  )
+
+rank_n_spaces <- regional_indicators %>%
+  filter(!is.na(n_spaces), !is.na(n_spaces_per_100k)) %>%
+  group_by(year) %>%
+  summarise(
+    indicator = "Number of spaces",
+    regions = n(),
+    rank_correlation = suppressWarnings(
+      cor(n_spaces, n_spaces_per_100k, method = "spearman")
+    ),
+    .groups = "drop"
+  )
+
+rank_permanent <- regional_indicators %>%
+  filter(!is.na(n_permanent), !is.na(n_permanent_per_100k)) %>%
+  group_by(year) %>%
+  summarise(
+    indicator = "Permanent spaces",
+    regions = n(),
+    rank_correlation = suppressWarnings(
+      cor(n_permanent, n_permanent_per_100k, method = "spearman")
+    ),
+    .groups = "drop"
+  )
+
+rank_higher_incidence <- regional_indicators %>%
+  filter(!is.na(n_higher_incidence), !is.na(n_higher_incidence_per_100k)) %>%
+  group_by(year) %>%
+  summarise(
+    indicator = "Higher incidence spaces",
+    regions = n(),
+    rank_correlation = suppressWarnings(
+      cor(n_higher_incidence, n_higher_incidence_per_100k, method = "spearman")
+    ),
+    .groups = "drop"
+  )
+
+rank_environment <- regional_indicators %>%
+  filter(!is.na(n_environment), !is.na(n_environment_per_100k)) %>%
+  group_by(year) %>%
+  summarise(
+    indicator = "Environment or ecology spaces",
+    regions = n(),
+    rank_correlation = suppressWarnings(
+      cor(n_environment, n_environment_per_100k, method = "spearman")
+    ),
+    .groups = "drop"
+  )
+
+rank_coastal_names <- regional_indicators %>%
+  filter(!is.na(n_coastal_names), !is.na(n_coastal_names_per_100k)) %>%
+  group_by(year) %>%
+  summarise(
+    indicator = "Coastal or fisheries names",
+    regions = n(),
+    rank_correlation = suppressWarnings(
+      cor(n_coastal_names, n_coastal_names_per_100k, method = "spearman")
+    ),
+    .groups = "drop"
+  )
+
+regional_rank_shift <- bind_rows(
+  rank_has_spaces,
+  rank_n_spaces,
+  rank_permanent,
+  rank_higher_incidence,
+  rank_environment,
+  rank_coastal_names
+)
+
+regional_rank_shift
+```
+
+```{r evaluation_coastal_names}
+coastal_name_matches %>%
+  count(year, municipio, environment, name = "n_matches") %>%
+  arrange(year, desc(n_matches))
+
+coastal_name_matches %>%
+  select(year, municipio, estado, rgn_id, space_name, topic, environment)
+```
+
+## 8. Interactive exploration of the series I can follow through time
+
+I plot each series once in its own units and once after relating it to population. For presence, the first plot is the share of municipalities, and the second is the share of people living in municipalities where that presence was recorded. For counts, the first plot is the regional total, and the second is that total per 100,000 people.
+
+```{r plot_data}
+plot_data <- regional_indicators %>%
+  filter(!is.na(year)) %>%
+  mutate(region_name = factor(region_name, levels = names(region_colors))) %>%
+  arrange(region_name, year) %>%
+  # I put the municipality counts in the hover text, so each point shows the count behind the plotted value
+  mutate(
+    hover_share_spaces = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Share of municipalities: ", sprintf("%.1f%%", 100 * share_with_spaces), "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities reported: ", n_municipalities_reported, "<br>",
+      "Municipalities with participation: ", municipalities_with_spaces
+    ),
+    hover_share_population_spaces = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Share of population: ", sprintf("%.1f%%", 100 * share_population_with_spaces), "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with participation: ", municipalities_with_spaces, "<br>",
+      "Population reported: ", round(population_reported), "<br>",
+      "Population in municipalities with participation: ", round(population_with_spaces)
+    ),
+    hover_share_environment = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Share of municipalities: ", sprintf("%.1f%%", 100 * share_with_environment), "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities reported: ", n_municipalities_environment_reported, "<br>",
+      "Municipalities with environment participation: ", municipalities_with_environment
+    ),
+    hover_share_population_environment = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Share of population: ", sprintf("%.1f%%", 100 * share_population_with_environment), "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with environment participation: ", municipalities_with_environment, "<br>",
+      "Population reported: ", round(population_environment_reported), "<br>",
+      "Population in municipalities with environment participation: ", round(population_with_environment)
+    ),
+    hover_n_spaces = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Count: ", n_spaces, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with participation: ", municipalities_with_spaces, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_n_spaces_per_100k = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Count per 100,000 people: ", round(n_spaces_per_100k, 2), "<br>",
+      "Count: ", n_spaces, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with participation: ", municipalities_with_spaces, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_permanent = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Permanent spaces: ", n_permanent, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with permanent spaces: ", municipalities_with_permanent, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_permanent_per_100k = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Permanent spaces per 100,000 people: ", round(n_permanent_per_100k, 2), "<br>",
+      "Permanent spaces: ", n_permanent, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with permanent spaces: ", municipalities_with_permanent, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_higher = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Higher incidence spaces: ", n_higher_incidence, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with higher incidence spaces: ", municipalities_with_higher_incidence, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_higher_per_100k = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Higher incidence spaces per 100,000 people: ", round(n_higher_incidence_per_100k, 2), "<br>",
+      "Higher incidence spaces: ", n_higher_incidence, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with higher incidence spaces: ", municipalities_with_higher_incidence, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_environment = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Count: ", n_environment, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with environment participation: ", municipalities_with_environment, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_environment_per_100k = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Count per 100,000 people: ", round(n_environment_per_100k, 2), "<br>",
+      "Count: ", n_environment, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with environment participation: ", municipalities_with_environment, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_coastal = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Spaces with coastal or fisheries names: ", n_coastal_names, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with a coastal or fisheries name: ", municipalities_with_coastal_names, "<br>",
+      "Population: ", round(population)
+    ),
+    hover_coastal_per_100k = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Spaces with coastal or fisheries names per 100,000 people: ", round(n_coastal_names_per_100k, 2), "<br>",
+      "Spaces with coastal or fisheries names: ", n_coastal_names, "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with a coastal or fisheries name: ", municipalities_with_coastal_names, "<br>",
+      "Population: ", round(population)
+    )
+  )
+```
+
+### Presence of participation
+
+I show the share of mapped Gulf municipalities with participation in every edition. The question changes across editions, so I read this series as coverage of formal participation.
+
+```{r plotly_data}
+plotly_data <- plot_data
+```
+
+```{r plotly_share_with_spaces}
+p_share_with_spaces <- plot_ly(
+  plotly_data %>% filter(!is.na(share_with_spaces)),
+  x = ~year,
+  y = ~share_with_spaces,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_share_spaces,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Share of municipalities with participation",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Share of municipalities", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_share_with_spaces
+```
+
+```{r plotly_share_population_with_spaces}
+p_share_population_with_spaces <- plot_ly(
+  plotly_data %>% filter(!is.na(share_population_with_spaces)),
+  x = ~year,
+  y = ~share_population_with_spaces,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_share_population_spaces,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Share of population in municipalities with participation",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Share of population", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_share_population_with_spaces
+```
+
+### Environment presence
+
+Through 2018, environment presence means that participation was recorded on environment or ecology. From 2020, it means that a listed space was coded to environment and ecology. I mark that change between 2018 and 2020.
+
+```{r plotly_share_with_environment}
+p_share_with_environment <- plot_ly(
+  plotly_data %>% filter(!is.na(share_with_environment)),
+  x = ~year,
+  y = ~share_with_environment,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_share_environment,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Share of municipalities with environment participation",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Share of municipalities", rangemode = "tozero"),
+    legend = list(title = list(text = "Region")),
+    shapes = list(
+      list(
+        type = "line",
+        x0 = 2019,
+        x1 = 2019,
+        y0 = 0,
+        y1 = 1,
+        yref = "paper",
+        line = list(color = "grey40", dash = "dash")
+      )
+    )
+  )
+p_share_with_environment
+```
+
+```{r plotly_share_population_with_environment}
+p_share_population_with_environment <- plot_ly(
+  plotly_data %>% filter(!is.na(share_population_with_environment)),
+  x = ~year,
+  y = ~share_population_with_environment,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_share_population_environment,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Share of population in municipalities with environment participation",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Share of population", rangemode = "tozero"),
+    legend = list(title = list(text = "Region")),
+    shapes = list(
+      list(
+        type = "line",
+        x0 = 2019,
+        x1 = 2019,
+        y0 = 0,
+        y1 = 1,
+        yref = "paper",
+        line = list(color = "grey40", dash = "dash")
+      )
+    )
+  )
+p_share_population_with_environment
+```
+
+### Organ counts, 2014 to 2018
+
+These counts are citizen organs. I keep them separate from the later lists of opened spaces.
+
+```{r organ_years}
+organ_years <- plotly_data %>%
+  filter(year %in% c(2014, 2016, 2018))
+```
+
+```{r plotly_organs}
+p_organs <- plot_ly(
+  organ_years %>% filter(!is.na(n_spaces)),
+  x = ~year,
+  y = ~n_spaces,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_n_spaces,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Citizen organs, 2014 to 2018",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Citizen organs", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_organs
+```
+
+```{r plotly_organs_per_100k}
+p_organs_per_100k <- plot_ly(
+  organ_years %>% filter(!is.na(n_spaces_per_100k)),
+  x = ~year,
+  y = ~n_spaces_per_100k,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_n_spaces_per_100k,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Citizen organs per 100,000 people, 2014 to 2018",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Citizen organs per 100,000 people", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_organs_per_100k
+```
+
+```{r plotly_environment_organs}
+p_environment_organs <- plot_ly(
+  organ_years %>% filter(!is.na(n_environment)),
+  x = ~year,
+  y = ~n_environment,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_environment,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Environment or ecology organs, 2014 to 2018",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Environment or ecology organs", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_environment_organs
+```
+
+```{r plotly_environment_organs_per_100k}
+p_environment_organs_per_100k <- plot_ly(
+  organ_years %>% filter(!is.na(n_environment_per_100k)),
+  x = ~year,
+  y = ~n_environment_per_100k,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_environment_per_100k,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Environment or ecology organs per 100,000 people, 2014 to 2018",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Environment or ecology organs per 100,000 people", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_environment_organs_per_100k
+```
+
+### Listed spaces, 2020 to 2024
+
+These counts are listed participation spaces. I plot the number of spaces, the permanent spaces, and the spaces with deliberation, shared management, or oversight.
+
+```{r listed_years}
+listed_years <- plotly_data %>%
+  filter(year >= 2020)
+```
+
+```{r plotly_listed_spaces}
+p_listed_spaces <- plot_ly(
+  listed_years %>% filter(!is.na(n_spaces)),
+  x = ~year,
+  y = ~n_spaces,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_n_spaces,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Listed participation spaces, 2020 to 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Listed spaces", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_listed_spaces
+```
+
+```{r plotly_listed_spaces_per_100k}
+p_listed_spaces_per_100k <- plot_ly(
+  listed_years %>% filter(!is.na(n_spaces_per_100k)),
+  x = ~year,
+  y = ~n_spaces_per_100k,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_n_spaces_per_100k,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Listed participation spaces per 100,000 people, 2020 to 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Listed spaces per 100,000 people", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_listed_spaces_per_100k
+```
+
+```{r plotly_listed_permanent}
+p_listed_permanent <- plot_ly(
+  listed_years %>% filter(!is.na(n_permanent)),
+  x = ~year,
+  y = ~n_permanent,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_permanent,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Permanent participation spaces, 2020 to 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Permanent spaces", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_listed_permanent
+```
+
+```{r plotly_listed_permanent_per_100k}
+p_listed_permanent_per_100k <- plot_ly(
+  listed_years %>% filter(!is.na(n_permanent_per_100k)),
+  x = ~year,
+  y = ~n_permanent_per_100k,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_permanent_per_100k,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Permanent participation spaces per 100,000 people, 2020 to 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Permanent spaces per 100,000 people", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_listed_permanent_per_100k
+```
+
+```{r plotly_listed_higher}
+p_listed_higher <- plot_ly(
+  listed_years %>% filter(!is.na(n_higher_incidence)),
+  x = ~year,
+  y = ~n_higher_incidence,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_higher,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Higher incidence participation spaces, 2020 to 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Higher incidence spaces", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_listed_higher
+```
+
+```{r plotly_listed_higher_per_100k}
+p_listed_higher_per_100k <- plot_ly(
+  listed_years %>% filter(!is.na(n_higher_incidence_per_100k)),
+  x = ~year,
+  y = ~n_higher_incidence_per_100k,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_higher_per_100k,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Higher incidence participation spaces per 100,000 people, 2020 to 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Higher incidence spaces per 100,000 people", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_listed_higher_per_100k
+```
+
+### Coastal or fisheries names, 2022 and 2024
+
+These counts are listed spaces whose names match a coastal or fisheries word after I remove the municipality name. The match is a first pass, and place names can still match.
+
+```{r named_years}
+named_years <- plotly_data %>%
+  filter(year %in% c(2022, 2024))
+```
+
+```{r plotly_coastal_names}
+p_coastal_names <- plot_ly(
+  named_years %>% filter(!is.na(n_coastal_names)),
+  x = ~year,
+  y = ~n_coastal_names,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_coastal,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Spaces with marine-related names, 2022 and 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Spaces with coastal or fisheries names", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_coastal_names
+```
+
+```{r plotly_coastal_names_per_100k}
+p_coastal_names_per_100k <- plot_ly(
+  named_years %>% filter(!is.na(n_coastal_names_per_100k)),
+  x = ~year,
+  y = ~n_coastal_names_per_100k,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_coastal_per_100k,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Spaces with coastal or fisheries names per 100,000 people, 2022 and 2024",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Spaces with coastal or fisheries names per 100,000 people", rangemode = "tozero"),
+    legend = list(title = list(text = "Region"))
+  )
+p_coastal_names_per_100k
+```
+
+## 9. Save the evaluation tables
+
+I save these exploration tables in `~/SP/v2026/CCE/updated_framework/civic/int`, because they are not scores yet.
+
+```{r save}
+write_csv(
+  municipal_indicators %>%
+    arrange(year, rgn_id, municipio) %>%
+    select(
+      cvegeo, municipio, estado, rgn_id, region_name, directly_coastal,
+      edition, year, population,
+      has_spaces, has_environment, n_spaces, n_permanent, n_higher_incidence,
+      n_environment, n_coastal_names, n_marine_environment,
+      has_spaces_per_100k, n_spaces_per_100k, n_permanent_per_100k,
+      n_higher_incidence_per_100k, n_environment_per_100k,
+      n_coastal_names_per_100k, n_marine_environment_per_100k,
+      environment_unit, spaces_unit
+    ),
+  file.path(int_dir, "cce_civic_participation_municipal_indicators.csv")
+)
+
+write_csv(
+  regional_indicators %>% arrange(year, rgn_id),
+  file.path(int_dir, "cce_civic_participation_regional_indicators.csv")
+)
+
+write_csv(
+  indicator_coverage,
+  file.path(int_dir, "cce_civic_participation_indicator_coverage.csv")
+)
+
+write_csv(
+  municipal_distribution,
+  file.path(int_dir, "cce_civic_participation_municipal_distribution.csv")
+)
+
+write_csv(
+  regional_rank_shift,
+  file.path(int_dir, "cce_civic_participation_regional_rank_shift.csv")
+)
+
+write_csv(
+  coastal_name_matches %>%
+    select(
+      year, edition, cvegeo, municipio, estado, rgn_id, directly_coastal,
+      space_name, topic, environment, fisheries, match_kind
+    ),
+  file.path(int_dir, "cce_civic_participation_coastal_name_matches.csv")
+)
+
+list.files(int_dir)
+```
+
+## 10. Current status scores for the three civic components
+
+Okay!! Based on that exploration, I decided to score three components of civic participation infrastructure from 0 to 100. 
+
+For now, I will keep the scores separate, so they can be compared before any average is chosen.
+
+1. Do the spaces exist, and do they have high levels of participation opportunities? 
+
+> I weighted each listed space by its highest recorded incidence level.  The incidence level is essentially is a description of each space, and what kind of participation it allows.  Some spaces report that they are multiple levels, but if that is the case, then only the category weights that reflect highest participation are counted. Información, another level, and an unidentified level receive 1. Consulta and Diálogo receive 2. Deliberación, Cogestión, and Vigilancia receive 3.  This reflects the level of participation that citizens are able to be in.
+
+
+2. Are these spaces permanent?
+
+> This is based on the municipal response on whether these participation spaces are permanent or not.  If they are permanent, then that describes whether the space lasts for future generations and as a stable infrastructure for continued input from citizens.  
+
+3. How many are marine? I count listed spaces whose names match fisheries, aquaculture, or shoreline care.
+
+** what are the ones they should have? 2-3 conflict topics, see how many they have covered!
+Managing parks/pas
+Fishing conflicts
+Livelihoods
+Tourism
+Coastal development
+
+
+> While I had hoped to isolate only these spaces and evaluate them for their participation level and permanence, the truth is that the actual names of the spaces have only been released in the last two years, 2022 and 2024, and so we only have two data points if we only consider these spaces.  In the future, we will be able to evaluate marine-related spaces much more in-depth.  For now, however, we can have a score reflect the presence of these spaces and whether they are maintained over time within each region. 
+
+> Additionally, all of these spaces that are marine-related actually were not reported within the "Environment and Ecology" theme, but instead span across themes such as livelihoods, agriculture, and tourism.  Therefore, it would not make sense for us to isolate spaces that are within the "Environment and Ecology" theme and track those instead.  It also tells us how interconnected ocean-related topics are to coastal communities, and highlights the fact that an increase in high-quality participation spaces that are permanent, regardless of the topic, increase the chance that these spaces are Gulf-related and that people can give input on decisions regarding the Gulf as they come up.  
+
+For each component I use the regional value per 100,000 people. The reference is the 90th quantile of that density across all regions and the years scored for that component.  A value at or above the reference scores 100, and a value of 0 stays 0.
+
+### Component 1. Do the spaces exist?
+
+** edit to max rather than 90th quantile!
+
+**There are six levels: Información, Consulta, Diálogo, Deliberación, Cogestión, and Vigilancia.**
+
+According to the regulatory framework and studies on participation in the Mexican public administration, each term is defined as follows:
+
+1. Information
+
+It is the basic level and an essential requirement for any other form of participation. It consists of the one-way flow through which government institutions make data, budgets, projects, and decisions available to citizens in a clear, accessible, and timely manner, guaranteeing the right of access to public information. [1] (https://www.gob.mx/cms/uploads/attachment/file/169308/material.pdf)
+
+2. Consulta
+
+It is the mechanism by which the government requests the opinion, perception, or stance of citizens on a specific issue, procedure, project, or public policy. It can be binding (mandatory for the authority) or non-binding, and is implemented through instruments such as public consultations, plebiscites, referendums, surveys, or citizen suggestion boxes. [1] (https://www2.iepcjalisco.org.mx/participacion-ciudadana/wp-content/uploads/2019/07/MPC-2021-Ejecutiva-1.pdf), [2] (https://blog.up.edu.mx/posgrados-de-gobierno-y-economia/los-mecanismos-de-participacion-ciudadana-en-mexico), [3] (https://www.gob.mx/cms/uploads/attachment/file/169308/material.pdf)
+
+3. Dialogue
+
+It is an open and bidirectional dialogue between authorities and social actors. Unlike a consultation, this involves a direct exchange of viewpoints to listen to demands, clarify doubts, and build mutual understanding on common problems, expressed in forums, working groups, public hearings, and appearances. [1] (https://participa.jalisco.gob.mx/mecanismo-de-participacion-ciudadana/), [2] (https://www.gob.mx/cms/uploads/attachment/file/169308/material.pdf), [3] (https://blog.up.edu.mx/posgrados-de-gobierno-y-economia/los-mecanismos-de-participacion-ciudadana-en-mexico)
+
+4. Deliberation
+
+It is an in-depth process of analysis, reasoned debate, and collective reflection among citizens and/or authorities to evaluate options and formulate proposals or consensus. It involves comparing ideas in an informed manner before making a public decision, operating through citizen assemblies, open town hall meetings, advisory councils, or open parliaments. [1] (https://portal.ine.mx/wp-content/uploads/2022/11/Deceyec-participacion-ciudadana-innovadora.pdf), [2] (https://www.scielo.org.mx/pdf/perlat/v19n38/v19n38a3.pdf), [3] (https://blog.up.edu.mx/posgrados-de-gobierno-y-economia/los-mecanismos-de-participacion-ciudadana-en-mexico), [4] (https://www.facebook.com/impepac/posts/i-sabes-qu%C3%A9-son-los-mecanismos-de-participaci%C3%B3n-ciudadana-son-una-serie-de-instr/3617003995200703/)
+
+5. Co-management (or Collaboration)
+
+It is the highest level of co-responsibility , where citizens and the government jointly design, decide on, and implement policies, programs, public works, or services. Both parties contribute resources, labor, or skills to solve a community problem, as in participatory budgeting, participatory planning, or community-based projects. [1] (https://www.iecm.mx/participacionciudadana/), [2] (https://participa.jalisco.gob.mx/mecanismo-de-participacion-ciudadana/)
+
+6. Surveillance
+
+It is the citizen oversight, auditing, and monitoring of the actions of public servants, the use of the budget, and the implementation of government projects or programs. Its objective is to prevent corruption and demand accountability through mechanisms such as social oversight, citizen observatories, citizen audits, and election observation. [1] (https://www.inegi.org.mx/temas/participacion/), [2] (https://participa.jalisco.gob.mx/mecanismo-de-participacion-ciudadana/), [3] (https://blog.up.edu.mx/posgrados-de-gobierno-y-economia/los-mecanismos-de-participacion-ciudadana-en-mexico), [4] (https://www.facebook.com/InstitutoElectoraldeMichoacanIEM/videos/sabes-que-son-los-mecanismos-de-participaci%C3%B3n-ciudadana-te-explicamos-un-poco-al/1346707757571291/), [5] (https://www.facebook.com/impepac/posts/i-sabes-qu%C3%A9-son-los-mecanismos-de-participaci%C3%B3n-ciudadana-son-una-serie-de-instr/3617003995200703/)
+
+
+```{r status_existence_weights}
+# Información exists as its own level only in 2025
+# a space with several levels receives the weight of its highest marked level
+weights_2020 <- spaces_2021 %>%
+  inner_join(gulf_municipalities %>% select(cvegeo), by = "cvegeo") %>%
+  mutate(
+    incidence_weight = case_when(
+      incidence %in% c("3", "4", "5") ~ 3,
+      incidence %in% c("1", "2") ~ 2,
+      TRUE ~ 1
+    )
+  ) %>%
+  group_by(cvegeo) %>%
+  summarise(incidence_weight_sum = sum(incidence_weight), .groups = "drop") %>%
+  mutate(year = 2020L)
+
+weights_2022 <- spaces_2023 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(ubicageo_f)), width = 5, pad = "0"),
+    channel = str_squish(canalpar_d),
+    consulta = str_squish(nincid1) == "1",
+    dialogo = str_squish(nincid2) == "1",
+    deliberacion = str_squish(nincid3) == "1",
+    cogestion = str_squish(nincid4) == "1",
+    vigilancia = str_squish(nincid5) == "1"
+  ) %>%
+  filter(!channel %in% c("", "0", "97", "98", "96")) %>%
+  inner_join(gulf_municipalities %>% select(cvegeo), by = "cvegeo") %>%
+  mutate(
+    incidence_weight = case_when(
+      deliberacion | cogestion | vigilancia ~ 3,
+      consulta | dialogo ~ 2,
+      TRUE ~ 1
+    )
+  ) %>%
+  group_by(cvegeo) %>%
+  summarise(incidence_weight_sum = sum(incidence_weight), .groups = "drop") %>%
+  mutate(year = 2022L)
+
+weights_2024 <- spaces_2025 %>%
+  transmute(
+    cvegeo = str_pad(str_squish(as.character(cvegeo)), width = 5, pad = "0"),
+    channel = str_squish(canalpar_d),
+    consulta = str_squish(nivein2) == "1",
+    dialogo = str_squish(nivein3) == "1",
+    deliberacion = str_squish(nivein4) == "1",
+    cogestion = str_squish(nivein5) == "1",
+    vigilancia = str_squish(nivein6) == "1"
+  ) %>%
+  filter(!channel %in% c("", "0", "97", "98", "96")) %>%
+  inner_join(gulf_municipalities %>% select(cvegeo), by = "cvegeo") %>%
+  mutate(
+    incidence_weight = case_when(
+      deliberacion | cogestion | vigilancia ~ 3,
+      consulta | dialogo ~ 2,
+      TRUE ~ 1
+    )
+  ) %>%
+  group_by(cvegeo) %>%
+  summarise(incidence_weight_sum = sum(incidence_weight), .groups = "drop") %>%
+  mutate(year = 2024L)
+
+incidence_weights <- bind_rows(weights_2020, weights_2022, weights_2024)
+
+existence_municipal <- municipal_indicators %>%
+  filter(year %in% c(2020, 2022, 2024)) %>%
+  left_join(incidence_weights, by = c("cvegeo", "year")) %>%
+  mutate(
+    incidence_weight_sum = case_when(
+      is.na(has_spaces) ~ NA_real_,
+      has_spaces == 0 ~ 0,
+      TRUE ~ coalesce(incidence_weight_sum, 0)
+    )
+  )
+
+existence_regional <- existence_municipal %>%
+  group_by(rgn_id, region_name, year) %>%
+  summarise(
+    n_municipalities = n(),
+    population = sum(population, na.rm = TRUE),
+    weighted_spaces = if_else(
+      all(is.na(incidence_weight_sum)),
+      NA_real_,
+      sum(incidence_weight_sum, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    weighted_spaces_per_100k = if_else(
+      !is.na(weighted_spaces) & population > 0,
+      weighted_spaces / population * per_people,
+      NA_real_
+    )
+  )
+
+existence_reference <- quantile(
+  existence_regional$weighted_spaces_per_100k,
+  probs = 0.9,
+  na.rm = TRUE,
+  names = FALSE
+)
+
+existence_regional <- existence_regional %>%
+  mutate(
+    status_existence = case_when(
+      is.na(weighted_spaces_per_100k) ~ NA_real_,
+      existence_reference <= 0 ~ NA_real_,
+      TRUE ~ pmin(100, weighted_spaces_per_100k / existence_reference * 100)
+    ),
+    region_name = factor(region_name, levels = names(region_colors)),
+    hover_status_existence = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Status: ", round(status_existence, 1), "<br>",
+      "Weighted spaces: ", round(weighted_spaces, 1), "<br>",
+      "Weighted spaces per 100,000 people: ", round(weighted_spaces_per_100k, 2), "<br>",
+      "Reference density: ", round(existence_reference, 2), "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Population: ", round(population)
+    )
+  ) %>%
+  arrange(region_name, year)
+
+existence_regional %>%
+  select(year, region_name, weighted_spaces, weighted_spaces_per_100k, status_existence) %>%
+  arrange(year, region_name)
+
+existence_reference
+```
+
+```{r plot_status_existence}
+p_status_existence <- plot_ly(
+  existence_regional %>% filter(!is.na(status_existence)),
+  x = ~year,
+  y = ~status_existence,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_status_existence,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Current status: participation spaces weighted by incidence",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Status (0 to 100)", range = c(0, 105)),
+    legend = list(title = list(text = "Region"))
+  )
+p_status_existence
+```
+
+### Component 2. Are these spaces permanent?
+
+```{r status_permanent}
+permanent_regional <- regional_indicators %>%
+  filter(year %in% c(2020, 2022, 2024)) %>%
+  transmute(
+    rgn_id,
+    region_name,
+    year,
+    n_municipalities,
+    population,
+    n_permanent,
+    municipalities_with_permanent,
+    n_permanent_per_100k
+  )
+
+permanent_reference <- quantile(
+  permanent_regional$n_permanent_per_100k,
+  probs = 0.9,
+  na.rm = TRUE,
+  names = FALSE
+)
+
+permanent_regional <- permanent_regional %>%
+  mutate(
+    status_permanent = case_when(
+      is.na(n_permanent_per_100k) ~ NA_real_,
+      permanent_reference <= 0 ~ NA_real_,
+      TRUE ~ pmin(100, n_permanent_per_100k / permanent_reference * 100)
+    ),
+    region_name = factor(region_name, levels = names(region_colors)),
+    hover_status_permanent = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Status: ", round(status_permanent, 1), "<br>",
+      "Permanent spaces: ", n_permanent, "<br>",
+      "Permanent spaces per 100,000 people: ", round(n_permanent_per_100k, 2), "<br>",
+      "Reference density: ", round(permanent_reference, 2), "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Municipalities with permanent spaces: ", municipalities_with_permanent, "<br>",
+      "Population: ", round(population)
+    )
+  ) %>%
+  arrange(region_name, year)
+
+permanent_regional %>%
+  select(year, region_name, n_permanent, n_permanent_per_100k, status_permanent) %>%
+  arrange(year, region_name)
+
+permanent_reference
+```
+
+```{r plot_status_permanent}
+p_status_permanent <- plot_ly(
+  permanent_regional %>% filter(!is.na(status_permanent)),
+  x = ~year,
+  y = ~status_permanent,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_status_permanent,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Current status: permanent participation spaces",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Status (0 to 100)", range = c(0, 105)),
+    legend = list(title = list(text = "Region"))
+  )
+p_status_permanent
+```
+
+#### 1 and 2 side by side
+
+I place the incidence weighted status next to the permanent status, so the same region and year can be compared on the same scale.
+
+```{r plot_status_existence_permanent, fig.width = 12, fig.height = 5.5}
+# I draw one trace for each region, and I show the legend only on the left panel
+regions_to_plot <- setdiff(names(region_colors), "INDEX")
+
+p_status_existence_side <- plot_ly()
+p_status_permanent_side <- plot_ly()
+
+for (region in regions_to_plot) {
+  existence_one <- existence_regional %>%
+    filter(as.character(region_name) == region, !is.na(status_existence))
+  permanent_one <- permanent_regional %>%
+    filter(as.character(region_name) == region, !is.na(status_permanent))
+
+  p_status_existence_side <- p_status_existence_side %>%
+    add_trace(
+      data = existence_one,
+      x = ~year,
+      y = ~status_existence,
+      type = "scatter",
+      mode = "lines+markers",
+      name = region,
+      legendgroup = region,
+      line = list(color = unname(region_colors[region])),
+      marker = list(color = unname(region_colors[region])),
+      text = ~hover_status_existence,
+      hoverinfo = "text"
+    )
+
+  p_status_permanent_side <- p_status_permanent_side %>%
+    add_trace(
+      data = permanent_one,
+      x = ~year,
+      y = ~status_permanent,
+      type = "scatter",
+      mode = "lines+markers",
+      name = region,
+      legendgroup = region,
+      showlegend = FALSE,
+      line = list(color = unname(region_colors[region])),
+      marker = list(color = unname(region_colors[region])),
+      text = ~hover_status_permanent,
+      hoverinfo = "text"
+    )
+}
+
+p_status_existence_permanent <- subplot(
+  p_status_existence_side,
+  p_status_permanent_side,
+  nrows = 1,
+  shareY = TRUE,
+  titleX = TRUE,
+  margin = 0.08
+) %>%
+  layout(
+    title = "Current status: incidence weighted spaces and permanent spaces",
+    yaxis = list(title = "Status (0 to 100)", range = c(0, 105)),
+    yaxis2 = list(range = c(0, 105)),
+    xaxis = list(title = "Reference year"),
+    xaxis2 = list(title = "Reference year"),
+    legend = list(title = list(text = "Region")),
+    annotations = list(
+      list(
+        x = 0.22,
+        y = 1.08,
+        text = "Weighted by incidence",
+        showarrow = FALSE,
+        xref = "paper",
+        yref = "paper"
+      ),
+      list(
+        x = 0.78,
+        y = 1.08,
+        text = "Permanent spaces",
+        showarrow = FALSE,
+        xref = "paper",
+        yref = "paper"
+      )
+    )
+  )
+
+p_status_existence_permanent
+```
+
+
+
+### Component 3. How many are marine?
+
+I count spaces whose names match fisheries, aquaculture, or shoreline care. The hover lists the municipality and the name of each of those spaces.
+
+```{r status_marine}
+marine_names <- coastal_name_matches %>%
+  filter(fisheries) %>%
+  group_by(rgn_id, year) %>%
+  summarise(
+    n_marine_spaces = n(),
+    marine_space_names = paste(paste0(municipio, ": ", space_name), collapse = "<br>"),
+    .groups = "drop"
+  )
+
+coastal_name_matches %>% filter(fisheries)
+
+marine_regional <- regional_indicators %>%
+  filter(year %in% c(2022, 2024)) %>%
+  select(rgn_id, region_name, year, n_municipalities, population) %>%
+  left_join(marine_names, by = c("rgn_id", "year")) %>%
+  mutate(
+    n_marine_spaces = coalesce(n_marine_spaces, 0),
+    marine_space_names = if_else(
+      is.na(marine_space_names) | marine_space_names == "",
+      "None",
+      marine_space_names
+    ),
+    n_marine_spaces_per_100k = if_else(
+      population > 0,
+      n_marine_spaces / population * per_people,
+      NA_real_
+    )
+  )
+
+marine_reference <- quantile(
+  marine_regional$n_marine_spaces_per_100k,
+  probs = 0.9,
+  na.rm = TRUE,
+  names = FALSE
+)
+
+marine_regional <- marine_regional %>%
+  mutate(
+    status_marine = case_when(
+      is.na(n_marine_spaces_per_100k) ~ NA_real_,
+      marine_reference <= 0 ~ NA_real_,
+      TRUE ~ pmin(100, n_marine_spaces_per_100k / marine_reference * 100)
+    ),
+    region_name = factor(region_name, levels = names(region_colors)),
+    hover_status_marine = paste0(
+      region_name, "<br>",
+      "Reference year: ", year, "<br>",
+      "Status: ", round(status_marine, 1), "<br>",
+      "Marine spaces: ", n_marine_spaces, "<br>",
+      "Marine spaces per 100,000 people: ", round(n_marine_spaces_per_100k, 2), "<br>",
+      "Reference density: ", round(marine_reference, 2), "<br>",
+      "Municipalities in the region: ", n_municipalities, "<br>",
+      "Population: ", round(population), "<br>",
+      "Marine space names:<br>",
+      marine_space_names
+    )
+  ) %>%
+  arrange(region_name, year)
+
+marine_regional %>%
+  select(year, region_name, n_marine_spaces, n_marine_spaces_per_100k, status_marine, marine_space_names) %>%
+  arrange(year, region_name)
+
+marine_reference
+```
+
+```{r plot_status_marine}
+p_status_marine <- plot_ly(
+  marine_regional %>% filter(!is.na(status_marine)),
+  x = ~year,
+  y = ~status_marine,
+  color = ~region_name,
+  colors = region_colors,
+  type = "scatter",
+  mode = "lines+markers",
+  text = ~hover_status_marine,
+  hoverinfo = "text"
+) %>%
+  layout(
+    title = "Current status: marine related participation spaces",
+    xaxis = list(title = "Reference year"),
+    yaxis = list(title = "Status (0 to 100)", range = c(0, 105)),
+    legend = list(title = list(text = "Region"))
+  )
+p_status_marine
+```
+
+
+

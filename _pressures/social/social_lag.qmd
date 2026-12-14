@@ -6,82 +6,127 @@ output:
     toc_float: true
 ---
 
-This notebook turns CONEVAL's locality-level **Indice de Rezago Social Longitudinal (IRSL)** into an OHI social pressure for the Gulf of California.
+This notebook turns CONEVAL locality scores for social lag into an OHI social pressure for the Gulf of California.
 
-Higher IRSL = more social lag = higher pressure (**1 = most pressure**).
+The score used here is the Indice de Rezago Social Longitudinal, called IRSL below. A higher IRSL value means more social lag. After scaling, a pressure of 1 means the most pressure.
 
-**Why IRSL (not IRS):** the cross-sectional IRS is rebuilt each census year and is not meant for year-to-year comparisons. IRSL is designed so the same locality can be compared across 2000, 2005, 2010, and 2020.
+IRSL is used instead of the ordinary IRS tables. The ordinary IRS tables are rebuilt for each census year, so the same locality cannot be compared cleanly from one year to the next. IRSL is built so the same locality can be compared across 2000, 2005, 2010, and 2020.
 
-**Pipeline:**
+Steps in this notebook:
 
-1. Read IRSL and reshape to one row per locality-year  
-2. Assign `rgn_id` from municipality (`municipality_to_rgnid_update.csv`)  
-3. Drop Ensenada and Mexicali  
-4. Build locality points from census `*l.shp` centroids (+ ITER lat/lon for gaps)  
-5. Keep localities inside the inland 50 km Gulf buffer  
-6. Scale IRSL to 0-1 on the pooled Gulf set (90th percentile = 1)  
-7. Unweighted mean by region in census years  
-8. Linearly interpolate to every year 2000-2020  
+1. Read the municipality table and keep the Gulf regions.
+2. Read both IRSL sheets and put each locality year on its own row.
+3. Attach the OHI region from the municipality.
+4. Build a point for each locality from census polygons, and fill gaps with ITER coordinates.
+5. Keep San Felipe and San Quintin localities that IRSL still lists under Mexicali or Ensenada.
+6. Keep localities that fall inside the inland 50 km Gulf buffer.
+7. Scale IRSL to a 0 to 1 pressure using all retained Gulf locality years.
+8. Average the locality pressures inside each region for the census years.
+9. Fill the years between 2000 and 2020 with a straight line between census years.
 
 ```{r setup}
+# load the packages used in this notebook
 library(tidyverse)
 library(readxl)
 library(sf)
 library(knitr)
+library(plotly)
 
+# set the default figure size and hide package messages
 knitr::opts_chunk$set(fig.width = 8, fig.height = 5, message = FALSE, warning = FALSE)
 
+# path to the coneval irsl workbook
 irsl_path <- "/home/shares/ohi/OHI_GOC/_raw_data/CONEVAL_indice_de_rezago/IRSL_localidades_00_20.xlsx"
+
+# path to the inland 50 km gulf buffer
 buffer_path <- "/home/shares/ohi/OHI_GOC/spatial/inland_50km_buffer/inland_50km_goc.shp"
+
+# path to the census locality coordinates used when a polygon is missing
 iter_path <- "/home/shares/ohi/OHI_GOC/_raw_data/census_inegi/iter_location/iter_00_cpv2020/conjunto_de_datos/conjunto_de_datos_iter_00CSV20.csv"
 
-loc_shp_paths <- c(
-  "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/02_bajacalifornia/conjunto_de_datos/02l.shp",
-  "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/03_bajacaliforniasur/conjunto_de_datos/03l.shp",
-  "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/14_jalisco/conjunto_de_datos/14l.shp",
-  "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/18_nayarit/conjunto_de_datos/18l.shp",
-  "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/25_sinaloa/conjunto_de_datos/25l.shp",
-  "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/26_sonora/conjunto_de_datos/26l.shp"
-)
+# census 2020 locality polygon files for the gulf states
+loc_shp_02 <- "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/02_bajacalifornia/conjunto_de_datos/02l.shp"
+loc_shp_03 <- "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/03_bajacaliforniasur/conjunto_de_datos/03l.shp"
+loc_shp_14 <- "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/14_jalisco/conjunto_de_datos/14l.shp"
+loc_shp_18 <- "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/18_nayarit/conjunto_de_datos/18l.shp"
+loc_shp_25 <- "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/25_sinaloa/conjunto_de_datos/25l.shp"
+loc_shp_26 <- "/home/shares/ohi/OHI_GOC/_raw_data/boundaries_inegi/census_2020/26_sonora/conjunto_de_datos/26l.shp"
 
-out_dir <- "_pressures/social/output"
+# folder where the score files are written
+out_dir <- "/home/shares/ohi/OHI_GOC/goal_prep/pressures/social_lag"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 
+# municipality to region table, with a local copy if the share path is missing
 mun_path <- "/home/shares/ohi/OHI_GOC/spatial/municipality_to_rgnid/municipality_to_rgnid_update.csv"
 if (!file.exists(mun_path)) {
   mun_path <- "/Users/manos/Documents/Cursor/social_pressures_and_resiliences/municipality_to_rgnid_update.csv"
 }
 
+# municipal polygons used to find localities that now belong to san felipe or san quintin
+mun_poly_path <- "/home/shares/ohi/OHI_GOC/spatial/delimitaciones_frontera_municipales_inegi/INEGI_Municipal_.shp"
+if (!file.exists(mun_poly_path)) {
+  mun_poly_path <- "/Users/manos/Documents/Cursor/social_pressures_and_resiliences/delimitaciones_frontera_municipales_inegi/INEGI_Municipal_.shp"
+}
+
+# state codes for the gulf of california states
 goc_ents <- c("02", "03", "14", "18", "25", "26")
+
+# projected coordinate system used for the spatial filters
 mexico_crs <- 6372
+
+# the upper end of the pressure scale is the 90th percentile of gulf irsl values
 quantile_p <- 0.90
+
+# years that have irsl values
 census_years <- c(2000, 2005, 2010, 2020)
+
+# years that the annual series should cover
 interp_years <- 2000:2020
 
-# irsl excel layout (excel 1-based rows/cols, confirmed from the file)
-# rows 1-7 = titles / headers / year labels
-# row 8 = blank; row 9+ = data
-# columns: A-B blank, C=clave, D=entidad, E=municipio, F=localidad,
-#          G-J=pop years, ... CI-CL=irsl years, CN-CQ=grado years
+# excel layout of the irsl workbook, using excel row and column numbers
+# rows 1 to 7 are titles, headers, and year labels
+# row 8 is blank, and the data start on row 9
+# columns a and b are blank
+# column c is the locality code
+# column d is the state name
+# column e is the municipality name
+# column f is the locality name
+# columns g to j are population for 2000, 2005, 2010, and 2020
+# columns ci to cl are irsl for those same years
+# columns cn to cq are the irsl grade for those same years
 irsl_data_start_row <- 9
 irsl_n_cols <- 95
 col_clave <- 3
 col_entidad <- 4
 col_municipio <- 5
 col_localidad <- 6
-col_pop <- c(pop_2000 = 7, pop_2005 = 8, pop_2010 = 9, pop_2020 = 10)
-col_irsl <- c(irsl_2000 = 87, irsl_2005 = 88, irsl_2010 = 89, irsl_2020 = 90)
-col_grado <- c(grado_2000 = 92, grado_2005 = 93, grado_2010 = 94, grado_2020 = 95)
+col_pop_2000 <- 7
+col_pop_2005 <- 8
+col_pop_2010 <- 9
+col_pop_2020 <- 10
+col_irsl_2000 <- 87
+col_irsl_2005 <- 88
+col_irsl_2010 <- 89
+col_irsl_2020 <- 90
+col_grado_2000 <- 92
+col_grado_2005 <- 93
+col_grado_2010 <- 94
+col_grado_2020 <- 95
 ```
 
 ## 1. Municipality to OHI region
 
+The municipality table tells us which OHI region each Gulf municipality belongs to. Ensenada and Mexicali are left out of that table because they cover large areas outside the Gulf coast used here. San Felipe and San Quintin localities are added back later, because the IRSL file still lists many of them under Mexicali or Ensenada.
+
 ```{r municipalities}
+# municipalities that are left out of the region join
 exclude_mun <- tibble(
   cve_ent = c("02", "02"),
   cve_mun = c("001", "002"),
   municipio_drop = c("ENSENADA", "MEXICALI")
 )
 
+# read the municipality table and make state and municipality codes the same width as the locality codes
 mun_lookup <- read_csv(mun_path, show_col_types = FALSE) %>%
   mutate(
     cve_ent = str_pad(as.integer(E03), width = 2, pad = "0"),
@@ -91,26 +136,44 @@ mun_lookup <- read_csv(mun_path, show_col_types = FALSE) %>%
   anti_join(exclude_mun, by = c("cve_ent", "cve_mun")) %>%
   select(cve_ent, cve_mun, municipio, estado, rgn_id, directly_coastal, both_pacific_gulf)
 
+# stop if the lookup is empty or has the same municipality twice
 stopifnot(nrow(mun_lookup) > 0)
 stopifnot(!anyDuplicated(mun_lookup %>% select(cve_ent, cve_mun)))
 
+# san felipe was created in 2021 from parts of mexicali and ensenada
+# san quintin was created in 2020 from part of ensenada
+# irsl still uses older municipality codes for many of those localities
+# keep both region rows so those localities can be assigned later
+san_felipe_lookup <- mun_lookup %>%
+  filter(cve_ent == "02", cve_mun == "007")
+
+san_quintin_lookup <- mun_lookup %>%
+  filter(cve_ent == "02", cve_mun == "006")
+
+stopifnot(nrow(san_felipe_lookup) == 1)
+stopifnot(nrow(san_quintin_lookup) == 1)
+
+# show how many municipalities remain in each region
 mun_lookup %>%
   count(rgn_id, name = "n_municipalities") %>%
-  kable(caption = "Municipalities per OHI region after dropping Ensenada and Mexicali")
+  kable(caption = "Municipalities per OHI region after leaving out Ensenada and Mexicali")
 ```
 
-## 2. Read IRSL Excel (both sheets)
+## 2. Read the IRSL workbook
 
-CONEVAL splits localities across two sheets. We force Excel columns A-CQ and data starting at row 9 with `range = cell_limits(...)`. That keeps blank leading columns, so fixed column numbers stay aligned. Using `skip` alone is unsafe because `readxl` can drop empty leading columns and then `col_clave = 3` no longer points at the locality code (that is why you saw 0 localities).
+CONEVAL splits localities across two sheets. The read keeps Excel columns A through CQ and starts at row 9. That keeps the blank leading columns, so the fixed column numbers stay aligned. Using skip alone can drop empty leading columns, and then column 3 would no longer be the locality code.
 
-### 2a. Read sheet 1 (AGS-MICH) into wide form
+### 2a. Read the first sheet
 
-```{r read-irsl-sheet1}
+```{r read irsl sheet 1}
+# stop if the workbook is not at the expected path
 stopifnot(file.exists(irsl_path))
+
+# list the sheet names
 irsl_sheets <- excel_sheets(irsl_path)
 irsl_sheets
 
-# force columns 1:95 and start at first data row (excel row 9)
+# read columns 1 to 95, starting at the first data row
 raw1 <- read_excel(
   irsl_path,
   sheet = irsl_sheets[[1]],
@@ -122,7 +185,7 @@ raw1 <- read_excel(
   .name_repair = "minimal"
 )
 
-# quick check: column 3 should look like 010010001
+# column 3 should look like a locality code, for example 010010001
 tibble(
   ncol = ncol(raw1),
   nrow = nrow(raw1),
@@ -131,40 +194,43 @@ tibble(
   col3_example = as.character(raw1[[3]][1]),
   col4_example = as.character(raw1[[4]][1])
 ) %>%
-  kable(caption = "Sheet 1 raw diagnostics (col3 should be a 9-digit clave)")
+  kable(caption = "First sheet checks. Column 3 should be a 9 digit locality code")
 
+# copy the columns we need into a named table
 irsl_wide1 <- tibble(
   clave_raw = as.character(raw1[[col_clave]]),
   entidad = as.character(raw1[[col_entidad]]),
   municipio_irsl = as.character(raw1[[col_municipio]]),
   localidad = as.character(raw1[[col_localidad]]),
-  pop_2000 = as.character(raw1[[col_pop[["pop_2000"]]]]),
-  pop_2005 = as.character(raw1[[col_pop[["pop_2005"]]]]),
-  pop_2010 = as.character(raw1[[col_pop[["pop_2010"]]]]),
-  pop_2020 = as.character(raw1[[col_pop[["pop_2020"]]]]),
-  irsl_2000 = as.character(raw1[[col_irsl[["irsl_2000"]]]]),
-  irsl_2005 = as.character(raw1[[col_irsl[["irsl_2005"]]]]),
-  irsl_2010 = as.character(raw1[[col_irsl[["irsl_2010"]]]]),
-  irsl_2020 = as.character(raw1[[col_irsl[["irsl_2020"]]]]),
-  grado_2000 = as.character(raw1[[col_grado[["grado_2000"]]]]),
-  grado_2005 = as.character(raw1[[col_grado[["grado_2005"]]]]),
-  grado_2010 = as.character(raw1[[col_grado[["grado_2010"]]]]),
-  grado_2020 = as.character(raw1[[col_grado[["grado_2020"]]]])
+  pop_2000 = as.character(raw1[[col_pop_2000]]),
+  pop_2005 = as.character(raw1[[col_pop_2005]]),
+  pop_2010 = as.character(raw1[[col_pop_2010]]),
+  pop_2020 = as.character(raw1[[col_pop_2020]]),
+  irsl_2000 = as.character(raw1[[col_irsl_2000]]),
+  irsl_2005 = as.character(raw1[[col_irsl_2005]]),
+  irsl_2010 = as.character(raw1[[col_irsl_2010]]),
+  irsl_2020 = as.character(raw1[[col_irsl_2020]]),
+  grado_2000 = as.character(raw1[[col_grado_2000]]),
+  grado_2005 = as.character(raw1[[col_grado_2005]]),
+  grado_2010 = as.character(raw1[[col_grado_2010]]),
+  grado_2020 = as.character(raw1[[col_grado_2020]])
 ) %>%
   mutate(
-    # excel may store clave as numeric (losing the leading zero)
+    # excel may store the locality code as a number and drop the leading zero
     clave_localidad = str_pad(str_replace(clave_raw, "\\.0$", ""), width = 9, pad = "0")
   ) %>%
   filter(str_detect(clave_localidad, "^[0-9]{9}$")) %>%
   select(-clave_raw)
 
+# show how many localities came from the first sheet
 nrow(irsl_wide1)
 head(irsl_wide1 %>% select(clave_localidad, entidad, municipio_irsl, localidad, irsl_2020), 5)
 ```
 
-### 2b. Read sheet 2 (MOR-ZAC) the same way
+### 2b. Read the second sheet the same way
 
-```{r read-irsl-sheet2}
+```{r read irsl sheet 2}
+# read the second sheet with the same columns and start row
 raw2 <- read_excel(
   irsl_path,
   sheet = irsl_sheets[[2]],
@@ -176,91 +242,122 @@ raw2 <- read_excel(
   .name_repair = "minimal"
 )
 
+# check that the second sheet also starts with a locality code
 tibble(
   ncol = ncol(raw2),
   nrow = nrow(raw2),
   col3_example = as.character(raw2[[3]][1]),
   col4_example = as.character(raw2[[4]][1])
 ) %>%
-  kable(caption = "Sheet 2 raw diagnostics")
+  kable(caption = "Second sheet checks")
 
+# copy the same columns from the second sheet
 irsl_wide2 <- tibble(
   clave_raw = as.character(raw2[[col_clave]]),
   entidad = as.character(raw2[[col_entidad]]),
   municipio_irsl = as.character(raw2[[col_municipio]]),
   localidad = as.character(raw2[[col_localidad]]),
-  pop_2000 = as.character(raw2[[col_pop[["pop_2000"]]]]),
-  pop_2005 = as.character(raw2[[col_pop[["pop_2005"]]]]),
-  pop_2010 = as.character(raw2[[col_pop[["pop_2010"]]]]),
-  pop_2020 = as.character(raw2[[col_pop[["pop_2020"]]]]),
-  irsl_2000 = as.character(raw2[[col_irsl[["irsl_2000"]]]]),
-  irsl_2005 = as.character(raw2[[col_irsl[["irsl_2005"]]]]),
-  irsl_2010 = as.character(raw2[[col_irsl[["irsl_2010"]]]]),
-  irsl_2020 = as.character(raw2[[col_irsl[["irsl_2020"]]]]),
-  grado_2000 = as.character(raw2[[col_grado[["grado_2000"]]]]),
-  grado_2005 = as.character(raw2[[col_grado[["grado_2005"]]]]),
-  grado_2010 = as.character(raw2[[col_grado[["grado_2010"]]]]),
-  grado_2020 = as.character(raw2[[col_grado[["grado_2020"]]]])
+  pop_2000 = as.character(raw2[[col_pop_2000]]),
+  pop_2005 = as.character(raw2[[col_pop_2005]]),
+  pop_2010 = as.character(raw2[[col_pop_2010]]),
+  pop_2020 = as.character(raw2[[col_pop_2020]]),
+  irsl_2000 = as.character(raw2[[col_irsl_2000]]),
+  irsl_2005 = as.character(raw2[[col_irsl_2005]]),
+  irsl_2010 = as.character(raw2[[col_irsl_2010]]),
+  irsl_2020 = as.character(raw2[[col_irsl_2020]]),
+  grado_2000 = as.character(raw2[[col_grado_2000]]),
+  grado_2005 = as.character(raw2[[col_grado_2005]]),
+  grado_2010 = as.character(raw2[[col_grado_2010]]),
+  grado_2020 = as.character(raw2[[col_grado_2020]])
 ) %>%
   mutate(
+    # restore the leading zero on the locality code
     clave_localidad = str_pad(str_replace(clave_raw, "\\.0$", ""), width = 9, pad = "0")
   ) %>%
   filter(str_detect(clave_localidad, "^[0-9]{9}$")) %>%
   select(-clave_raw)
 
+# stack the two sheets into one table
 irsl_wide <- bind_rows(irsl_wide1, irsl_wide2)
 
 irsl_wide %>%
   summarise(n_localities = n()) %>%
-  kable(caption = "Localities after reading both IRSL sheets (wide)")
+  kable(caption = "Localities after reading both IRSL sheets")
 
 stopifnot(nrow(irsl_wide) > 0)
 ```
 
-### 2c. Replace N.A. with missing, then pivot long
+### 2c. Replace missing text, then put each year on its own row
 
-```{r irsl-clean-na}
+```{r irsl clean missing values}
+# text values that mean the irsl or population is missing
 na_tokens <- c("N.A.", "N.A", "NA", "n.a.", "n.a")
 
+# turn those missing texts into NA, then turn population and irsl into numbers
 irsl_wide_clean <- irsl_wide %>%
-  mutate(across(
-    starts_with(c("pop_", "irsl_", "grado_")),
-    ~ if_else(.x %in% na_tokens | .x == "", NA_character_, .x)
-  )) %>%
-  mutate(across(starts_with(c("pop_", "irsl_")), as.numeric))
+  mutate(
+    pop_2000 = if_else(pop_2000 %in% na_tokens | pop_2000 == "", NA_character_, pop_2000),
+    pop_2005 = if_else(pop_2005 %in% na_tokens | pop_2005 == "", NA_character_, pop_2005),
+    pop_2010 = if_else(pop_2010 %in% na_tokens | pop_2010 == "", NA_character_, pop_2010),
+    pop_2020 = if_else(pop_2020 %in% na_tokens | pop_2020 == "", NA_character_, pop_2020),
+    irsl_2000 = if_else(irsl_2000 %in% na_tokens | irsl_2000 == "", NA_character_, irsl_2000),
+    irsl_2005 = if_else(irsl_2005 %in% na_tokens | irsl_2005 == "", NA_character_, irsl_2005),
+    irsl_2010 = if_else(irsl_2010 %in% na_tokens | irsl_2010 == "", NA_character_, irsl_2010),
+    irsl_2020 = if_else(irsl_2020 %in% na_tokens | irsl_2020 == "", NA_character_, irsl_2020),
+    grado_2000 = if_else(grado_2000 %in% na_tokens | grado_2000 == "", NA_character_, grado_2000),
+    grado_2005 = if_else(grado_2005 %in% na_tokens | grado_2005 == "", NA_character_, grado_2005),
+    grado_2010 = if_else(grado_2010 %in% na_tokens | grado_2010 == "", NA_character_, grado_2010),
+    grado_2020 = if_else(grado_2020 %in% na_tokens | grado_2020 == "", NA_character_, grado_2020)
+  ) %>%
+  mutate(
+    pop_2000 = as.numeric(pop_2000),
+    pop_2005 = as.numeric(pop_2005),
+    pop_2010 = as.numeric(pop_2010),
+    pop_2020 = as.numeric(pop_2020),
+    irsl_2000 = as.numeric(irsl_2000),
+    irsl_2005 = as.numeric(irsl_2005),
+    irsl_2010 = as.numeric(irsl_2010),
+    irsl_2020 = as.numeric(irsl_2020)
+  )
 ```
 
-```{r irsl-pivot-long}
+```{r irsl one row per year}
+# population, one row per locality and year
 irsl_pop <- irsl_wide_clean %>%
-  select(clave_localidad, entidad, municipio_irsl, localidad, starts_with("pop_")) %>%
+  select(clave_localidad, entidad, municipio_irsl, localidad, pop_2000, pop_2005, pop_2010, pop_2020) %>%
   pivot_longer(
-    cols = starts_with("pop_"),
+    cols = c(pop_2000, pop_2005, pop_2010, pop_2020),
     names_to = "year",
     names_prefix = "pop_",
     values_to = "poblacion"
   ) %>%
   mutate(year = as.integer(year))
 
+# irsl value, one row per locality and year
 irsl_index <- irsl_wide_clean %>%
-  select(clave_localidad, starts_with("irsl_")) %>%
+  select(clave_localidad, irsl_2000, irsl_2005, irsl_2010, irsl_2020) %>%
   pivot_longer(
-    cols = starts_with("irsl_"),
+    cols = c(irsl_2000, irsl_2005, irsl_2010, irsl_2020),
     names_to = "year",
     names_prefix = "irsl_",
     values_to = "irsl"
   ) %>%
   mutate(year = as.integer(year))
 
+# irsl grade, one row per locality and year
 irsl_grado <- irsl_wide_clean %>%
-  select(clave_localidad, starts_with("grado_")) %>%
+  select(clave_localidad, grado_2000, grado_2005, grado_2010, grado_2020) %>%
   pivot_longer(
-    cols = starts_with("grado_"),
+    cols = c(grado_2000, grado_2005, grado_2010, grado_2020),
     names_to = "year",
     names_prefix = "grado_",
     values_to = "grado"
   ) %>%
   mutate(year = as.integer(year))
 
+# join the three tables and keep rows that have an irsl value
+# the first two characters of the locality code are the state
+# the next three characters are the municipality
 irsl_all <- irsl_pop %>%
   left_join(irsl_index, by = c("clave_localidad", "year")) %>%
   left_join(irsl_grado, by = c("clave_localidad", "year")) %>%
@@ -272,18 +369,24 @@ irsl_all <- irsl_pop %>%
 
 irsl_all %>%
   count(year, name = "n_localities") %>%
-  kable(caption = "Localities with IRSL by year (national, before Gulf filters)")
+  kable(caption = "Localities with IRSL by year, before the Gulf filters")
 ```
 
-## 3. Join municipalities to get `rgn_id`
+## 3. Join municipalities to get the OHI region
 
-```{r join-regions}
+```{r join regions}
+# keep localities whose municipality is in the gulf region table
 irsl_mun <- irsl_all %>%
   inner_join(mun_lookup, by = c("cve_ent", "cve_mun"))
 
+# keep mexicali and ensenada localities for now
+# san felipe and san quintin ones among them are added back after the locality points exist
+irsl_mexicali_ensenada <- irsl_all %>%
+  filter(cve_ent == "02", cve_mun %in% c("001", "002"))
+
 irsl_mun %>%
   count(year, name = "n_localities") %>%
-  kable(caption = "Localities after municipality-to-region join")
+  kable(caption = "Localities after joining municipalities to regions")
 
 irsl_mun %>%
   distinct(rgn_id, cve_ent, cve_mun, municipio) %>%
@@ -293,27 +396,45 @@ irsl_mun %>%
 
 ## 4. Build locality points
 
-Use the same census locality polygons as the population notebook. Centroids give coordinates for most localities. ITER fills gaps with lat/lon.
+Census locality polygons give a point for most localities. ITER coordinates fill localities that have no polygon.
 
-```{r locality-polygons}
-loc_poly <- map_dfr(loc_shp_paths, ~ st_read(.x, quiet = TRUE)) %>%
+```{r locality polygons}
+# read the census locality polygons for each gulf state
+loc_poly_02 <- st_read(loc_shp_02, quiet = TRUE)
+loc_poly_03 <- st_read(loc_shp_03, quiet = TRUE)
+loc_poly_14 <- st_read(loc_shp_14, quiet = TRUE)
+loc_poly_18 <- st_read(loc_shp_18, quiet = TRUE)
+loc_poly_25 <- st_read(loc_shp_25, quiet = TRUE)
+loc_poly_26 <- st_read(loc_shp_26, quiet = TRUE)
+
+# stack the state files and repair invalid shapes
+loc_poly <- bind_rows(
+  loc_poly_02,
+  loc_poly_03,
+  loc_poly_14,
+  loc_poly_18,
+  loc_poly_25,
+  loc_poly_26
+) %>%
   st_make_valid() %>%
   mutate(
+    # build the same 9 digit locality code used by irsl
     cve_ent = str_pad(as.character(CVE_ENT), width = 2, pad = "0"),
     cve_mun = str_pad(as.character(CVE_MUN), width = 3, pad = "0"),
     cve_loc = str_pad(as.character(CVE_LOC), width = 4, pad = "0"),
     clave_localidad = paste0(cve_ent, cve_mun, cve_loc)
   )
 
+# place one point inside each locality polygon
 pts_from_poly <- loc_poly %>%
   st_point_on_surface() %>%
   transmute(clave_localidad, source = "polygon_centroid")
-# mapview(pts_from_poly)
 
 nrow(pts_from_poly)
 ```
 
-```{r locality-iter-gaps}
+```{r locality iter gaps}
+# read iter coordinates and keep real localities in the gulf states
 iter <- read_csv(iter_path, show_col_types = FALSE) %>%
   filter(
     ENTIDAD %in% goc_ents,
@@ -323,12 +444,14 @@ iter <- read_csv(iter_path, show_col_types = FALSE) %>%
     suppressWarnings(as.numeric(as.character(LOC))) > 0
   ) %>%
   mutate(
+    # build the same 9 digit locality code used by irsl
     clave_localidad = paste0(
       str_pad(as.integer(ENTIDAD), 2, pad = "0"),
       str_pad(as.integer(MUN), 3, pad = "0"),
       str_pad(as.integer(LOC), 4, pad = "0")
     ),
-    # iter stores coordinates as dms text; convert roughly to decimal degrees
+    # iter stores coordinates as degrees, minutes, and seconds
+    # convert that text to decimal degrees
     lon_txt = str_replace_all(LONGITUD, "[NnSsEeWw\"'?`]", ""),
     lat_txt = str_replace_all(LATITUD, "[NnSsEeWw\"'?`]", ""),
     lon_parts = str_match(lon_txt, "(\\d+)\\D+(\\d+)\\D+(\\d+(?:\\.\\d+)?)"),
@@ -338,14 +461,17 @@ iter <- read_csv(iter_path, show_col_types = FALSE) %>%
   ) %>%
   filter(!is.na(lon_dd), !is.na(lat_dd))
 
+# locality codes that have iter coordinates but no polygon point
 missing_claves <- setdiff(iter$clave_localidad, pts_from_poly$clave_localidad)
 
+# turn those iter coordinates into points
 pts_from_iter <- iter %>%
   filter(clave_localidad %in% missing_claves) %>%
   distinct(clave_localidad, lon_dd, lat_dd) %>%
   st_as_sf(coords = c("lon_dd", "lat_dd"), crs = 4326) %>%
   transmute(clave_localidad, source = "iter_latlon")
 
+# combine polygon points and iter points, then keep one point per locality
 pts <- bind_rows(
   st_transform(pts_from_poly, mexico_crs),
   st_transform(pts_from_iter, mexico_crs)
@@ -357,25 +483,217 @@ tibble(
   n_iter_only = nrow(pts_from_iter),
   n_points_total = nrow(pts)
 ) %>%
-  kable(caption = "Locality point sources")
+  kable(caption = "Where the locality points come from")
 ```
 
-## 5. Keep localities inside the inland 50 km Gulf buffer
+## 5. Keep San Felipe and San Quintin localities, then keep localities inside the inland 50 km Gulf buffer
 
-The buffer is only a geographic filter. Region still comes from the municipality lookup.
+San Felipe and San Quintin were carved out of Mexicali and Ensenada. Mexicali and Ensenada are left out of the region join, so those older municipality codes would otherwise disappear before the buffer filter.
 
-```{r buffer-filter}
+The two cases are not quite the same in the IRSL file:
+
+* San Felipe was created in 2021, after the 2020 census. Its localities still use Mexicali or Ensenada locality codes in IRSL and in the 2020 points. A point inside the San Felipe boundary can be joined by locality code.
+* San Quintin was created in 2020. Its 2020 IRSL rows and points already use San Quintin locality codes. The earlier IRSL values for the same places are still under Ensenada codes. Those older codes do not match the 2020 San Quintin codes, so they are linked by locality name instead.
+
+A locality stays in the scores only if it also falls inside the inland 50 km Gulf buffer. The buffer is a location filter. The region still comes from the municipality table.
+
+```{r keep new municipality localities}
+# the municipal polygon file must exist before these localities can be found
+stopifnot(file.exists(mun_poly_path))
+
+# read the municipal polygons once
+mun_poly <- st_read(mun_poly_path, quiet = TRUE) %>%
+  st_make_valid() %>%
+  st_transform(mexico_crs)
+
+# current san felipe municipal boundary
+# the inegi municipal id for san felipe is 02007
+san_felipe_poly <- mun_poly %>%
+  filter(as.character(ID) == "02007")
+
+# current san quintin municipal boundary
+# the inegi municipal id for san quintin is 02006
+san_quintin_poly <- mun_poly %>%
+  filter(as.character(ID) == "02006")
+
+stopifnot(nrow(san_felipe_poly) == 1)
+stopifnot(nrow(san_quintin_poly) == 1)
+
+# locality codes whose point falls inside the san felipe boundary
+san_felipe_claves <- pts %>%
+  st_filter(san_felipe_poly, .predicate = st_intersects) %>%
+  st_drop_geometry() %>%
+  distinct(clave_localidad)
+
+# locality codes whose point falls inside the san quintin boundary
+# these are usually the 2020 san quintin codes that start with 02006
+san_quintin_claves <- pts %>%
+  st_filter(san_quintin_poly, .predicate = st_intersects) %>%
+  st_drop_geometry() %>%
+  distinct(clave_localidad)
+
+# keep the mexicali and ensenada irsl rows that fall inside san felipe
+# assign them the san felipe municipality code and region
+irsl_san_felipe <- irsl_mexicali_ensenada %>%
+  inner_join(san_felipe_claves, by = "clave_localidad") %>%
+  mutate(
+    cve_mun = "007",
+    municipio = san_felipe_lookup$municipio[[1]],
+    estado = san_felipe_lookup$estado[[1]],
+    rgn_id = san_felipe_lookup$rgn_id[[1]],
+    directly_coastal = san_felipe_lookup$directly_coastal[[1]],
+    both_pacific_gulf = san_felipe_lookup$both_pacific_gulf[[1]]
+  ) %>%
+  select(
+    clave_localidad, entidad, municipio_irsl, localidad, year, poblacion,
+    irsl, grado, cve_ent, cve_mun, municipio, estado, rgn_id,
+    directly_coastal, both_pacific_gulf
+  )
+
+# stop if no san felipe locality was found
+stopifnot(n_distinct(irsl_san_felipe$clave_localidad) > 0)
+
+# san quintin is different from san felipe
+# the 2020 points and irsl rows already use municipality code 006
+# the earlier irsl values are still under ensenada codes 001
+# those older codes do not match, so link them by locality name
+
+# san quintin localities that already have 2020 irsl and fall inside the san quintin boundary
+san_quintin_now <- irsl_all %>%
+  filter(cve_ent == "02", cve_mun == "006") %>%
+  inner_join(san_quintin_claves, by = "clave_localidad") %>%
+  distinct(clave_localidad, localidad) %>%
+  mutate(
+    # make a simple matching name: lower case, no accents, no punctuation
+    name_norm = localidad %>%
+      iconv(to = "ASCII//TRANSLIT") %>%
+      str_to_lower() %>%
+      str_replace_all("[^a-z0-9]+", " ") %>%
+      str_squish()
+  )
+
+# ensenada irsl localities that might be the older san quintin places
+# leave out any locality already kept as san felipe
+ensenada_old <- irsl_mexicali_ensenada %>%
+  filter(cve_mun == "001") %>%
+  anti_join(san_felipe_claves, by = "clave_localidad") %>%
+  distinct(clave_localidad, localidad) %>%
+  mutate(
+    name_norm = localidad %>%
+      iconv(to = "ASCII//TRANSLIT") %>%
+      str_to_lower() %>%
+      str_replace_all("[^a-z0-9]+", " ") %>%
+      str_squish()
+  )
+
+# keep only names that appear once on each side, so the match is safe
+san_quintin_unique_names <- san_quintin_now %>%
+  count(name_norm, name = "n") %>%
+  filter(n == 1) %>%
+  select(name_norm)
+
+ensenada_unique_names <- ensenada_old %>%
+  count(name_norm, name = "n") %>%
+  filter(n == 1) %>%
+  select(name_norm)
+
+# crosswalk from the older ensenada locality code to the current san quintin locality code
+san_quintin_crosswalk <- san_quintin_now %>%
+  semi_join(san_quintin_unique_names, by = "name_norm") %>%
+  inner_join(
+    ensenada_old %>%
+      semi_join(ensenada_unique_names, by = "name_norm") %>%
+      select(clave_ensenada = clave_localidad, name_norm, localidad_ensenada = localidad),
+    by = "name_norm"
+  ) %>%
+  select(
+    clave_localidad,
+    localidad,
+    clave_ensenada,
+    localidad_ensenada,
+    name_norm
+  )
+
+# take the earlier ensenada irsl years and attach them to the current san quintin locality code
+# using the san quintin code means the existing 2020 points and the buffer filter still work
+irsl_san_quintin <- irsl_mexicali_ensenada %>%
+  filter(cve_mun == "001") %>%
+  inner_join(
+    san_quintin_crosswalk %>%
+      select(clave_ensenada, clave_san_quintin = clave_localidad),
+    by = c("clave_localidad" = "clave_ensenada")
+  ) %>%
+  mutate(
+    # replace the older ensenada code with the matched san quintin code
+    clave_localidad = clave_san_quintin,
+    cve_mun = "006",
+    municipio = san_quintin_lookup$municipio[[1]],
+    estado = san_quintin_lookup$estado[[1]],
+    rgn_id = san_quintin_lookup$rgn_id[[1]],
+    directly_coastal = san_quintin_lookup$directly_coastal[[1]],
+    both_pacific_gulf = san_quintin_lookup$both_pacific_gulf[[1]]
+  ) %>%
+  select(
+    clave_localidad, entidad, municipio_irsl, localidad, year, poblacion,
+    irsl, grado, cve_ent, cve_mun, municipio, estado, rgn_id,
+    directly_coastal, both_pacific_gulf
+  )
+
+# if a san quintin locality already has a score for that year, do not add a second row
+existing_san_quintin_years <- irsl_mun %>%
+  filter(cve_ent == "02", cve_mun == "006") %>%
+  distinct(clave_localidad, year)
+
+irsl_san_quintin <- irsl_san_quintin %>%
+  anti_join(existing_san_quintin_years, by = c("clave_localidad", "year"))
+
+# stop if no san quintin earlier years were matched
+stopifnot(n_distinct(irsl_san_quintin$clave_localidad) > 0)
+
+# add both sets to the gulf locality table
+# the 2020 san quintin rows already joined under municipality code 006
+# these added rows are earlier years that were still coded as ensenada
+irsl_mun <- bind_rows(irsl_mun, irsl_san_felipe, irsl_san_quintin)
+
+# show how many san felipe localities came from mexicali and from ensenada
+irsl_san_felipe %>%
+  distinct(clave_localidad, localidad, municipio_irsl) %>%
+  count(municipio_irsl, name = "n_localities") %>%
+  kable(caption = "San Felipe localities kept from the Mexicali and Ensenada IRSL rows")
+
+irsl_san_felipe %>%
+  count(year, name = "n_localities") %>%
+  kable(caption = "San Felipe locality years with IRSL, before the buffer filter")
+
+# show the name matches used for san quintin
+san_quintin_crosswalk %>%
+  summarise(
+    n_matched_localities = n(),
+    n_san_quintin_in_boundary = n_distinct(san_quintin_now$clave_localidad)
+  ) %>%
+  kable(caption = "San Quintin localities matched by name to older Ensenada IRSL rows")
+
+irsl_san_quintin %>%
+  count(year, name = "n_localities") %>%
+  kable(caption = "San Quintin locality years added from older Ensenada IRSL rows, before the buffer filter")
+```
+
+```{r buffer filter}
+# read the inland 50 km gulf buffer and put it in the same coordinate system as the points
 buffer <- st_read(buffer_path, quiet = TRUE) %>%
   st_make_valid() %>%
   st_transform(mexico_crs)
 
+# keep locality points that fall inside the buffer
 pts_in_buffer <- pts %>%
   st_filter(buffer, .predicate = st_intersects)
 
+# locality codes that fall inside the buffer
 coastal_claves <- pts_in_buffer %>%
   st_drop_geometry() %>%
   distinct(clave_localidad, source)
 
+# keep irsl rows for localities inside the buffer
 irsl_goc <- irsl_mun %>%
   inner_join(coastal_claves, by = "clave_localidad")
 
@@ -386,18 +704,37 @@ irsl_goc %>%
 irsl_goc %>%
   distinct(cve_ent, cve_mun, municipio, rgn_id) %>%
   arrange(rgn_id, cve_ent, cve_mun) %>%
-  kable(caption = "Municipalities retained after municipality join + buffer filter") # no san felipe because it was not made into a municipality until 2022.
+  kable(caption = "Municipalities kept after the region join and the buffer filter")
+
+# show how many san felipe localities remain after the buffer filter
+irsl_goc %>%
+  filter(cve_ent == "02", cve_mun == "007") %>%
+  count(year, name = "n_localities") %>%
+  kable(caption = "San Felipe localities kept inside the inland 50 km Gulf buffer")
+
+# show how many san quintin localities remain after the buffer filter
+# this includes the 2020 san quintin codes and the earlier ensenada codes now assigned to san quintin
+irsl_goc %>%
+  filter(cve_ent == "02", cve_mun == "006") %>%
+  count(year, name = "n_localities") %>%
+  kable(caption = "San Quintin localities kept inside the inland 50 km Gulf buffer")
 ```
 
-## 6. Scale IRSL to 0-1 (all Gulf locality-years)
+## 6. Scale IRSL to a 0 to 1 pressure
 
-Because IRSL is longitudinally comparable, min and the `quantile_p` ceiling are taken from **all** retained locality-years together.
+IRSL can be compared across years, so the lowest value and the 90th percentile are taken from all retained Gulf locality years together. Values at or above that 90th percentile become a pressure of 1. Values at the lowest IRSL become a pressure of 0.
 
-```{r rescale}
+```{r scale irsl}
+# lowest irsl among the retained gulf locality years
 ref_low <- min(irsl_goc$irsl, na.rm = TRUE)
+
+# 90th percentile of irsl among the retained gulf locality years
 ref_high <- as.numeric(quantile(irsl_goc$irsl, probs = quantile_p, na.rm = TRUE))
+
+# stop if the scale cannot be computed
 stopifnot(is.finite(ref_low), is.finite(ref_high), ref_high > ref_low)
 
+# scale each irsl value to 0 to 1, then keep the result inside that range
 irsl_scaled <- irsl_goc %>%
   mutate(
     pressure = (irsl - ref_low) / (ref_high - ref_low),
@@ -411,10 +748,11 @@ tibble(
   n_locality_years = nrow(irsl_scaled),
   n_at_one = sum(irsl_scaled$pressure == 1, na.rm = TRUE)
 ) %>%
-  kable(digits = 3, caption = "Pooled Gulf IRSL scaling")
+  kable(digits = 3, caption = "Gulf IRSL scaling")
 ```
 
-```{r plot-irsl}
+```{r plot irsl}
+# histogram of irsl by census year, with the pressure cutoff marked
 irsl_scaled %>%
   ggplot(aes(x = irsl)) +
   geom_histogram(bins = 40, fill = "grey75", color = "white") +
@@ -422,14 +760,15 @@ irsl_scaled %>%
   facet_wrap(~ year, scales = "free_y") +
   labs(
     title = "IRSL on Gulf coastal localities",
-    subtitle = paste0("red line = pooled Gulf ", quantile_p * 100, "th percentile (pressure = 1)"),
+    subtitle = paste0("red line = Gulf ", quantile_p * 100, "th percentile, where pressure = 1"),
     x = "IRSL",
     y = "localities"
   ) +
   theme_minimal()
 ```
 
-```{r locality-change}
+```{r locality change}
+# compare localities that have irsl in both 2010 and 2020
 change_2010_2020 <- irsl_scaled %>%
   filter(year %in% c(2010, 2020)) %>%
   select(clave_localidad, rgn_id, year, irsl, pressure) %>%
@@ -440,6 +779,7 @@ change_2010_2020 <- irsl_scaled %>%
     delta_pressure = pressure_2020 - pressure_2010
   )
 
+# a negative change means less social lag
 change_2010_2020 %>%
   summarise(
     n_localities = n(),
@@ -447,14 +787,15 @@ change_2010_2020 %>%
     share_improved = mean(delta_irsl < 0),
     share_worsened = mean(delta_irsl > 0)
   ) %>%
-  kable(digits = 3, caption = "Locality IRSL change, 2010 to 2020 (negative = less lag)")
+  kable(digits = 3, caption = "Locality IRSL change from 2010 to 2020. A negative change means less lag")
 ```
 
-## 7. Unweighted regional means (census years)
+## 7. Average pressure by region in the census years
 
-Each locality counts equally inside its region.
+Each locality counts the same inside its region.
 
-```{r region-means}
+```{r region means}
+# average the locality pressures inside each region and census year
 scores_census <- irsl_scaled %>%
   group_by(year, rgn_id) %>%
   summarise(
@@ -471,18 +812,20 @@ scores_census <- irsl_scaled %>%
 
 scores_census %>%
   select(rgn_id, year, n_localities, n_municipalities, pressure) %>%
-  kable(digits = 3, caption = "Unweighted social lag pressure by region (census years)")
+  kable(digits = 3, caption = "Social lag pressure by region in the census years")
 ```
 
-## 8. Interpolate to every year 2000-2020
+## 8. Fill every year from 2000 to 2020
 
-First build a complete region x census-year grid (missing cells are `NA`).  
-`approx()` needs **at least two** non-NA census years, so regions with only one year (here Region_2 in 2020 only) are not linearly interpolated: that single year is kept, other years stay `NA`. Regions with zero years stay all `NA`.
+First build a full table of regions and census years. A missing cell stays empty.
+
+A straight line between census years needs at least two census years with a score. If a region has only one census year with a score, that year is kept and the other years stay empty. If a region has no census year with a score, every year stays empty.
 
 ```{r interpolate}
+# all nine ohi regions
 all_rgn_ids <- paste0("Region_", 1:9)
 
-# complete census-year grid so every region has rows for 2000/2005/2010/2020
+# make sure every region has a row for 2000, 2005, 2010, and 2020
 scores_grid <- scores_census %>%
   select(rgn_id, year, pressure, n_localities, n_municipalities) %>%
   complete(
@@ -497,53 +840,83 @@ scores_grid <- scores_census %>%
   mutate(rgn_num = as.integer(str_remove(rgn_id, "Region_"))) %>%
   arrange(rgn_num, year)
 
+# show regions that are missing a census year score
 scores_grid %>%
   filter(is.na(pressure)) %>%
   count(rgn_id, name = "n_missing_census_years") %>%
-  kable(caption = "Region-years with no social-lag pressure (cannot interpolate from these alone)")
+  kable(caption = "Region years with no social lag pressure")
 
-pressure_annual <- scores_grid %>%
-  group_by(rgn_id, rgn_num) %>%
-  group_modify(function(df, keys) {
-    ok <- !is.na(df$pressure)
-    n_ok <- sum(ok)
+# fill the years between census scores, one region at a time
+pressure_annual_list <- list()
 
-    if (n_ok >= 2) {
-      tibble(
-        year = interp_years,
-        pressure = approx(
-          x = df$year[ok],
-          y = df$pressure[ok],
-          xout = interp_years,
-          method = "linear",
-          rule = 1
-        )$y
-      )
-    } else if (n_ok == 1) {
-      # one census year only: keep that year, leave the rest missing
-      tibble(
-        year = interp_years,
-        pressure = if_else(interp_years == df$year[ok], df$pressure[ok], NA_real_)
-      )
-    } else {
-      tibble(year = interp_years, pressure = NA_real_)
-    }
-  }) %>%
-  ungroup() %>%
+for (i in seq_along(all_rgn_ids)) {
+  # region being filled
+  this_rgn <- all_rgn_ids[i]
+  this_rgn_num <- i
+
+  # census scores for this region, in year order
+  df <- scores_grid %>%
+    filter(rgn_id == this_rgn) %>%
+    arrange(year)
+
+  # census years that have a score
+  ok <- !is.na(df$pressure)
+  n_ok <- sum(ok)
+
+  if (n_ok >= 2) {
+    # draw a straight line between the census years that have a score
+    filled <- approx(
+      x = df$year[ok],
+      y = df$pressure[ok],
+      xout = interp_years,
+      method = "linear",
+      rule = 1
+    )$y
+
+    pressure_annual_list[[i]] <- tibble(
+      rgn_id = this_rgn,
+      rgn_num = this_rgn_num,
+      year = interp_years,
+      pressure = filled
+    )
+  } else if (n_ok == 1) {
+    # only one census year has a score, so keep that year and leave the others empty
+    pressure_annual_list[[i]] <- tibble(
+      rgn_id = this_rgn,
+      rgn_num = this_rgn_num,
+      year = interp_years,
+      pressure = if_else(interp_years == df$year[ok], df$pressure[ok], NA_real_)
+    )
+  } else {
+    # no census year has a score
+    pressure_annual_list[[i]] <- tibble(
+      rgn_id = this_rgn,
+      rgn_num = this_rgn_num,
+      year = interp_years,
+      pressure = NA_real_
+    )
+  }
+}
+
+# stack the yearly scores for all regions
+pressure_annual <- bind_rows(pressure_annual_list) %>%
   arrange(rgn_num, year)
 
-# round only for export; keep full precision for plotting so lines stay linear
+# round only for the exported file
+# the plot keeps the unrounded values so the lines stay straight
 pressure_csv <- pressure_annual %>%
   filter(!is.na(pressure)) %>%
   mutate(pressure = round(pressure, 2)) %>%
   select(rgn_id, year, pressure)
 ```
 
-```{r write-outputs}
+```{r write outputs}
+# output file paths
 loc_path <- file.path(out_dir, "social_lag_localities.csv")
 census_path <- file.path(out_dir, "social_lag_pressure_census_years.csv")
 csv_path <- file.path(out_dir, "social_lag_pressure.csv")
 
+# locality level scores
 loc_csv <- irsl_scaled %>%
   select(
     year, rgn_id, cve_ent, cve_mun, clave_localidad,
@@ -552,6 +925,7 @@ loc_csv <- irsl_scaled %>%
   ) %>%
   arrange(year, rgn_id, clave_localidad)
 
+# write the locality file, the census year file, and the annual file
 write_csv(loc_csv, loc_path)
 write_csv(
   scores_census %>%
@@ -564,18 +938,17 @@ write_csv(pressure_csv, csv_path)
 pressure_annual %>%
   filter(year %in% census_years) %>%
   select(rgn_id, year, pressure) %>%
-  kable(digits = 2, caption = "Interpolated series at census years")
+  kable(digits = 2, caption = "Filled series at the census years")
 ```
 
 Locality file: `r loc_path`
 
-Census-year regional file: `r census_path`
+Census year regional file: `r census_path`
 
 Annual regional file: `r csv_path`
 
-```{r plot-region-pressure}
-library(plotly)
-
+```{r plot region pressure}
+# readable names for the nine regions
 rgn_labels <- c(
   "Region_1" = "Western Upper Gulf",
   "Region_2" = "Western Midriff Islands",
@@ -588,6 +961,7 @@ rgn_labels <- c(
   "Region_9" = "Southeastern Gulf"
 )
 
+# colors for the nine regions
 rgn_colors <- c(
   "Region_1" = "#C03729",
   "Region_2" = "#E68C7C",
@@ -600,28 +974,34 @@ rgn_colors <- c(
   "Region_9" = "#8d61a9"
 )
 
+# add region names to the annual scores
 plot_annual <- pressure_annual %>%
   mutate(
-    region = recode(rgn_id, !!!rgn_labels),
+    region = rgn_labels[rgn_id],
     region = factor(region, levels = unname(rgn_labels))
   )
 
+# add region names to the census year scores
 plot_census <- scores_census %>%
   mutate(
-    region = recode(rgn_id, !!!rgn_labels),
+    region = rgn_labels[rgn_id],
     region = factor(region, levels = unname(rgn_labels))
   )
 
+# colors named by the readable region names
+plot_colors <- setNames(unname(rgn_colors), unname(rgn_labels))
+
+# line for the filled years, and points for the census years
 p <- ggplot(plot_annual, aes(x = year, y = pressure, color = region)) +
   geom_line(linewidth = 0.8) +
   geom_point(data = plot_census, size = 2) +
-  scale_color_manual(values = setNames(unname(rgn_colors), unname(rgn_labels))) +
+  scale_color_manual(values = plot_colors) +
   scale_y_continuous(limits = c(0, 1)) +
   labs(
     title = "Social lag pressure by OHI region",
-    subtitle = "points = census years; lines = linear interpolation",
+    subtitle = "points are census years, and lines fill the years between them",
     x = NULL,
-    y = "pressure (0 = least, 1 = most)",
+    y = "pressure, from 0 for least to 1 for most",
     color = "region"
   ) +
   theme_minimal()
@@ -631,10 +1011,12 @@ ggplotly(p, tooltip = c("x", "y", "colour"))
 
 ## Notes
 
-- **Region:** locality -> municipality (`cve_ent` + `cve_mun`) -> `rgn_id`
-- **Buffer:** geographic filter only (`inland_50km_goc.shp`)
-- **Points:** census `*l.shp` centroids, plus ITER lat/lon for localities without polygons
-- **Interpolation:** fills years between 2000, 2005, 2010, and 2020 only
+The region comes from the locality municipality. The state code and municipality code are matched to the municipality table, and that table gives the OHI region.
 
+San Felipe localities are still listed under Mexicali or Ensenada in the IRSL file, so they can be kept by matching locality codes to the San Felipe boundary. San Quintin localities have 2020 values under the San Quintin code, and earlier values under Ensenada with different locality codes, so those earlier years are linked by locality name. A locality is kept in the scores when it also falls inside the 50 km buffer.
 
-Also note, IRSL only has census years 2000, 2005, 2010, 2020. So there are no estimated values for 2015...
+The buffer only decides which localities are close enough to the Gulf. It does not assign the region.
+
+Locality points come from census locality polygons. ITER latitude and longitude are used when a locality has no polygon.
+
+The annual series fills the years between 2000, 2005, 2010, and 2020. IRSL has no values for 2015 or the other years between those census years.
