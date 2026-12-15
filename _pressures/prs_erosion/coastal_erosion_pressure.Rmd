@@ -1,0 +1,502 @@
+---
+title: "Coastal erosion pressure"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+This notebook builds one coastal-erosion pressure for each Gulf region.
+
+The rate comes from shoreline transects prepared by Yedid Zambrano-Medina
+and published with Zambrano-Medina, Plata-Rocha, Monjardin-Armenta, and
+Franco-Ochoa (2023, *Land*, https://doi.org/10.3390/land12040782). The same
+shoreline work is described in Franco-Ochoa et al. (2020, *Applied Sciences*).
+The files used here are the five state shapefiles in
+`/home/shares/ohi/OHI_GOC/_raw_data/Yedid_coastal_erosion/DATOS_EROSION_CRUDOS`.
+
+Each row is one transect: a short line cast across the shore. The rate on
+that line is the end point rate, `EPR`, in meters per year. It is the
+movement from the first shoreline to the last shoreline, divided by the
+years between those two dates. A negative rate is inland movement. A
+positive rate is seaward movement. The files record two shoreline dates on
+every transect. The five-date regression rate reported in the 2023 paper is
+not in these shapefiles.
+
+The pressure uses the beach lines from the access work
+(`_pressures/access/beach_access/data/beach.shp`). Those lines are playa
+features, and their position is marked approximate. A transect is kept when
+it crosses a 50 m buffer around a beach line. On each kept transect, a
+seaward rate is set to 0 and stays in the average. An inland rate is divided
+by 1 m/year and capped at 1. The region pressure is the mean of those
+transect scores. One meter per year is about 40 m of inland movement over
+the years in these files, which is about a beach width in this gulf.
+
+The result is one number per region for 2025. It is written to
+`output/coastal_erosion_pressure.csv`.
+
+```{r setup}
+library(sf)
+library(tidyverse)
+library(knitr)
+
+# Distances below are in meters, in the Mexico LCC projection.
+sf_use_s2(FALSE)
+knitr::opts_chunk$set(fig.width = 8, fig.height = 6, message = FALSE, warning = FALSE)
+
+target_crs <- "EPSG:6372"
+reference_m_per_year <- 1
+beach_buffer_m <- 50
+pressure_year <- 2025
+
+data_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/Yedid_coastal_erosion/DATOS_EROSION_CRUDOS"
+beach_path <- "/home/frazier/ohi_goc_prep/_pressures/access/beach_access/data/beach.shp"
+rgn_path <- "/home/frazier/ohi_goc_prep/spatial/ohi_regions/goc_ohi_rgns.shp"
+
+out_dir <- "/home/frazier/ohi_goc_prep/_pressures/prs_erosion/output"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+region_names <- c(
+  "1" = "Western Upper Gulf",
+  "2" = "Western Midriff Islands",
+  "3" = "Western Central Gulf",
+  "4" = "Western Southern Gulf",
+  "5" = "Eastern Upper Gulf",
+  "6" = "Eastern Midriff Islands",
+  "7" = "Southern Sonora Coast",
+  "8" = "Sinaloa Coast",
+  "9" = "Southeastern Gulf"
+)
+
+state_files <- tibble(
+  state = c(
+    "Baja California",
+    "Baja California Sur",
+    "Sonora",
+    "Sinaloa",
+    "Nayarit"
+  ),
+  file = c(
+    "rates_BC_Norte.shp",
+    "rates_BC_Sur.shp",
+    "rates_Sonora.shp",
+    "rates_Sinaloa.shp",
+    "rates_Nayarit.shp"
+  )
+)
+```
+
+## 1. What the columns mean
+
+These names come from the Digital Shoreline Analysis System.
+
+```{r field-guide}
+field_guide <- tibble(
+  column = c(
+    "OBJECTID", "TransectID", "BaselineID", "GroupID", "TransOrder",
+    "Azimuth", "ShrCount", "TCD", "SHAPE_Leng", "SCE", "NSM", "EPR", "EPRunc"
+  ),
+  meaning = c(
+    "Row number in the shapefile",
+    "Transect number assigned by DSAS",
+    "Which baseline the transect was drawn from",
+    "Which group of baselines",
+    "Order of the transect along the baseline",
+    "Direction of the transect, degrees clockwise from north",
+    "How many shoreline dates the transect crossed",
+    "Distance along the baseline from its start to this transect, in meters",
+    "Length of the transect line, in meters",
+    "Distance between the two shoreline positions that are farthest apart, in meters",
+    "Movement from the older shoreline to the younger one, in meters. Negative is inland",
+    "NSM divided by the years between those two shorelines, in meters per year",
+    "Uncertainty of EPR, in meters per year"
+  )
+)
+
+kable(field_guide, col.names = c("Column", "What it stores"))
+```
+
+## 2. Read the transects
+
+Baja California and Sonora are stored in UTM zone 12. Sinaloa and Nayarit
+are stored in UTM zone 13. Each file is moved into the same Mexico LCC
+projection before the files are stacked. A `state` column records which
+file the row came from.
+
+```{r read-transects}
+transect_list <- list()
+
+for (i in seq_len(nrow(state_files))) {
+  one_path <- file.path(data_dir, state_files$file[i])
+  one <- st_read(one_path, quiet = TRUE)
+  one <- st_transform(one, target_crs)
+  one <- st_make_valid(one)
+  one$state <- state_files$state[i]
+  transect_list[[i]] <- one
+}
+
+transects <- bind_rows(transect_list)
+
+cat("Transects:", nrow(transects), "\n")
+cat("States:", paste(unique(transects$state), collapse = ", "), "\n")
+```
+
+```{r preview}
+preview <- transects %>%
+  st_drop_geometry() %>%
+  select(state, TransectID, ShrCount, TCD, SHAPE_Leng, SCE, NSM, EPR, EPRunc) %>%
+  slice_head(n = 8)
+
+kable(preview, digits = 2, caption = "First eight transects, after the files are stacked.")
+```
+
+```{r count-by-state}
+count_by_state <- transects %>%
+  st_drop_geometry() %>%
+  count(state, name = "transects")
+
+kable(count_by_state, col.names = c("State file", "Transects"))
+```
+
+Every transect in these files crossed two shorelines. With two shorelines,
+the envelope `SCE` is the same distance as the absolute value of `NSM`.
+
+```{r two-dates}
+two_dates <- transects %>%
+  st_drop_geometry() %>%
+  summarise(
+    transects = n(),
+    shorelines = paste(sort(unique(ShrCount)), collapse = ", "),
+    envelope_matches_movement = mean(abs(SCE - abs(NSM)) < 0.05)
+  )
+
+kable(
+  two_dates,
+  digits = 3,
+  col.names = c("Transects", "Shoreline counts present", "Share where SCE matches abs(NSM)")
+)
+```
+
+## 3. A map of the raw rates
+
+Orange is inland movement. Blue is seaward movement. The color stops at
+−5 and 5 m/year so a few very large rates do not set the scale. Land is
+shown in grey.
+
+```{r regions}
+regions <- st_read(rgn_path, quiet = TRUE) %>%
+  st_make_valid() %>%
+  st_transform(target_crs) %>%
+  mutate(
+    rgn_id = trimws(as.character(rgn_id)),
+    location = trimws(as.character(location)),
+    region_number = as.integer(str_remove(rgn_id, "Region_"))
+  )
+
+land <- regions %>% filter(location == "land")
+marine <- regions %>% filter(location == "marine")
+marine_bbox <- st_bbox(marine)
+```
+
+```{r raw-map}
+map_rates <- transects %>%
+  mutate(epr_display = pmin(pmax(EPR, -5), 5))
+
+p_raw <- ggplot() +
+  geom_sf(data = land, fill = "grey92", color = NA) +
+  geom_sf(data = marine, fill = "#d6eaf8", color = NA) +
+  geom_sf(data = map_rates, aes(color = epr_display), linewidth = 0.15) +
+  scale_color_gradient2(
+    low = "#d95f0e",
+    mid = "grey80",
+    high = "#2c7fb8",
+    midpoint = 0,
+    limits = c(-5, 5),
+    name = "m/year"
+  ) +
+  coord_sf(
+    xlim = marine_bbox[c("xmin", "xmax")],
+    ylim = marine_bbox[c("ymin", "ymax")],
+    expand = FALSE
+  ) +
+  labs(
+    title = "End point rate on every transect",
+    subtitle = "Orange is inland movement. Blue is seaward movement."
+  ) +
+  theme_void()
+
+ggsave(file.path(out_dir, "epr_map_all_transects.png"), p_raw, width = 8, height = 9, dpi = 110)
+p_raw
+```
+
+## 4. Keep the transects on a beach
+
+The beach file covers both Mexican coasts. The lines near the transects are
+kept, each line is buffered by 50 m, and a transect is kept when it crosses
+one of those buffers.
+
+```{r beach-filter}
+transect_window <- st_buffer(st_as_sfc(st_bbox(transects)), 1000)
+
+beaches <- st_read(beach_path, quiet = TRUE) %>%
+  st_make_valid() %>%
+  st_transform(target_crs) %>%
+  st_filter(transect_window)
+
+beach_zone <- st_buffer(beaches, beach_buffer_m) %>%
+  st_make_valid()
+
+beach_transects <- transects %>%
+  st_filter(beach_zone, .predicate = st_intersects) %>%
+  mutate(transect_key = row_number())
+
+beach_counts <- beach_transects %>%
+  st_drop_geometry() %>%
+  count(state, name = "on_beach") %>%
+  left_join(
+    transects %>% st_drop_geometry() %>% count(state, name = "all_transects"),
+    by = "state"
+  ) %>%
+  mutate(share = on_beach / all_transects)
+
+kable(
+  beach_counts,
+  digits = 3,
+  col.names = c("State file", "On a beach", "All transects", "Share")
+)
+```
+
+## 5. Assign each beach transect to a region
+
+The region is the marine region that contains the midpoint of the transect.
+The marine outlines are simplified by 100 m so this count can finish. A
+midpoint on land, or outside the nine regions, is left unmatched and is not
+used in the pressure.
+
+```{r assign-region}
+marine_simple <- marine %>%
+  st_simplify(dTolerance = 100, preserveTopology = TRUE) %>%
+  st_make_valid() %>%
+  select(rgn_id, region_number)
+
+midpoints <- st_centroid(beach_transects)
+
+placed <- st_join(
+  midpoints,
+  marine_simple,
+  join = st_intersects,
+  left = TRUE
+) %>%
+  group_by(transect_key) %>%
+  slice(1) %>%
+  ungroup() %>%
+  st_drop_geometry() %>%
+  select(transect_key, rgn_id, region_number)
+
+beach_transects <- beach_transects %>%
+  left_join(placed, by = "transect_key") %>%
+  mutate(
+    region_name = region_names[as.character(region_number)]
+  )
+```
+
+## 6. The raw rates in each region
+
+These histograms use the beach transects that fall in a region. The window
+is −15 to 10 m/year. The table under the figure gives the full range,
+including the rates outside that window.
+
+```{r epr-by-region}
+in_region <- beach_transects %>%
+  filter(!is.na(rgn_id)) %>%
+  mutate(region_name = factor(region_name, levels = unname(region_names)))
+
+epr_by_region <- in_region %>%
+  st_drop_geometry() %>%
+  group_by(region_number, region_name) %>%
+  summarise(
+    transects = n(),
+    minimum = min(EPR),
+    p05 = quantile(EPR, 0.05),
+    median = median(EPR),
+    p95 = quantile(EPR, 0.95),
+    maximum = max(EPR),
+    .groups = "drop"
+  ) %>%
+  arrange(region_number)
+
+kable(
+  epr_by_region,
+  digits = 2,
+  col.names = c(
+    "Region", "Name", "Transects", "Minimum", "5th percentile",
+    "Median", "95th percentile", "Maximum"
+  ),
+  caption = "Raw end point rate on beach transects, meters per year. Negative is inland."
+)
+```
+
+```{r epr-histogram}
+p_epr <- in_region %>%
+  st_drop_geometry() %>%
+  ggplot(aes(EPR)) +
+  geom_histogram(binwidth = 0.25, fill = "#d95f0e", color = NA) +
+  geom_vline(xintercept = 0, color = "grey20") +
+  coord_cartesian(xlim = c(-15, 10)) +
+  facet_wrap(vars(region_name), scales = "free_y", ncol = 1) +
+  labs(
+    title = "End point rate on beach transects",
+    subtitle = "The window is −15 to 10 m/year. The line is no net movement.",
+    x = "End point rate (m/year)",
+    y = "Transects"
+  ) +
+  theme_minimal()
+
+ggsave(file.path(out_dir, "epr_histogram_by_region.png"), p_epr, width = 8, height = 11, dpi = 110)
+p_epr
+```
+
+## 7. Turn the rate into a pressure
+
+On each transect:
+
+1. If `EPR` is negative, the erosion rate is `-EPR`. The sign flip makes inland movement a positive number.
+2. If `EPR` is zero or positive, the erosion rate is 0. The transect stays in the average.
+3. Divide that erosion rate by 1 m/year.
+4. If the result is above 1, set it to 1.
+
+The pressure for a region is the mean of those values. The mean is rounded to two decimals, and the year is 2025.
+
+```{r score}
+scored <- in_region %>%
+  mutate(
+    erosion_m_per_year = pmax(-EPR, 0),
+    pressure = pmin(erosion_m_per_year / reference_m_per_year, 1)
+  )
+
+pressure_summary <- scored %>%
+  st_drop_geometry() %>%
+  group_by(region_number, rgn_id, region_name) %>%
+  summarise(
+    transects = n(),
+    mean_pressure = mean(pressure),
+    share_zero = mean(pressure == 0),
+    share_capped = mean(pressure == 1),
+    .groups = "drop"
+  ) %>%
+  arrange(region_number)
+
+# Every marine region is listed. A region with no beach transect would be blank.
+pressure_table <- marine %>%
+  st_drop_geometry() %>%
+  select(rgn_id, region_number) %>%
+  distinct() %>%
+  arrange(region_number) %>%
+  mutate(region_name = region_names[as.character(region_number)]) %>%
+  left_join(
+    pressure_summary %>% select(rgn_id, transects, mean_pressure, share_zero, share_capped),
+    by = "rgn_id"
+  ) %>%
+  mutate(
+    year = pressure_year,
+    pressure = round(mean_pressure, 2)
+  )
+
+kable(
+  pressure_table %>%
+    select(region_number, region_name, transects, pressure, share_zero, share_capped),
+  digits = 2,
+  col.names = c(
+    "Region", "Name", "Beach transects", "Pressure",
+    "Share at 0", "Share capped at 1"
+  ),
+  caption = "Regional pressure. The reference rate is 1 m/year."
+)
+```
+
+```{r pressure-histogram}
+p_pressure <- scored %>%
+  st_drop_geometry() %>%
+  ggplot(aes(pressure)) +
+  geom_histogram(binwidth = 0.05, fill = "#d95f0e", color = NA, boundary = 0) +
+  facet_wrap(vars(region_name), scales = "free_y", ncol = 1) +
+  labs(
+    title = "Rescaled beach transects",
+    subtitle = "0 is no inland movement. 1 is retreat of 1 m/year or faster.",
+    x = "Pressure",
+    y = "Transects"
+  ) +
+  theme_minimal()
+
+ggsave(
+  file.path(out_dir, "pressure_histogram_by_region.png"),
+  p_pressure,
+  width = 8,
+  height = 11,
+  dpi = 110
+)
+p_pressure
+```
+
+```{r pressure-map}
+map_pressure <- marine %>%
+  left_join(
+    pressure_table %>% select(rgn_id, pressure),
+    by = "rgn_id"
+  )
+
+p_pressure_map <- ggplot() +
+  geom_sf(data = land, fill = "grey92", color = "grey70", linewidth = 0.25) +
+  geom_sf(data = map_pressure, aes(fill = pressure), color = "grey30", linewidth = 0.3) +
+  scale_fill_distiller(
+    palette = "YlOrRd",
+    direction = 1,
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.25),
+    name = "Pressure"
+  ) +
+  coord_sf(
+    xlim = marine_bbox[c("xmin", "xmax")],
+    ylim = marine_bbox[c("ymin", "ymax")],
+    expand = FALSE
+  ) +
+  labs(
+    title = "Coastal erosion pressure, 2025",
+    subtitle = "Mean of beach transects. Darker red is a higher pressure."
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "right"
+  )
+
+ggsave(
+  file.path(out_dir, "coastal_erosion_pressure_map.png"),
+  p_pressure_map,
+  width = 7,
+  height = 8,
+  dpi = 120
+)
+p_pressure_map
+```
+
+## 8. Save the pressure
+
+Rows with a calculated pressure are written. A region with no beach
+transects is left out of the file.
+
+```{r save}
+erosion_pressure <- pressure_table %>%
+  filter(!is.na(pressure)) %>%
+  arrange(region_number) %>%
+  transmute(
+    rgn_id,
+    year = pressure_year,
+    pressure
+  )
+
+write_csv(erosion_pressure, file.path(out_dir, "coastal_erosion_pressure.csv"))
+
+kable(erosion_pressure, caption = "Rows written to output/coastal_erosion_pressure.csv")
+```
