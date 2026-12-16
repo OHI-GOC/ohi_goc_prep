@@ -1,0 +1,568 @@
+---
+title: "OHI GoC: master list of GMAE and CNGMD programs"
+author: "*Compiled on `r date()` by `r Sys.info()['user']`*"
+format:
+  html:
+    code-fold: show
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    theme: cerulean
+    highlight-style: haddock
+editor:
+  markdown:
+    wrap: sentence
+  chunk_output_type: console
+editor_options:
+  chunk_output_type: console
+---
+
+# What this script does
+
+I build two files I can work with by hand:
+
+1. A list of every unique program name I can find in the GMAE state environment data and in the CNGMD municipal public policy data.
+2. An empty spreadsheet of goal components, each with its layer id and its status reference point.
+
+I then assign each program to a component. Scoring from 0 to 1 comes later, once those assignments are in place.
+
+I only keep programs that touch Gulf of California OHI municipalities from the municipality to region mapping. That way inland municipalities in the same states do not enter the master list.
+
+Outline:
+
+1. Set paths and small helpers.
+2. Read the OHI municipality mapping.
+3. Read GMAE programs from every topic that has a program list.
+4. Read CNGMD evaluated program names for OHI municipalities.
+5. Stack the unique names into one master list.
+6. Write the Excel and csv outputs.
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+library(here)
+library(openxlsx)
+
+knitr::opts_chunk$set(
+  fig.width = 9,
+  fig.height = 5,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+## 1. Paths and helpers
+
+```{r paths}
+# GMAE: same Mazu path as the explore scripts.
+gmae_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/GMAE_environmental_state_data/d2026"
+
+# CNGMD public policy package
+cngmd_dir <- "/home/shares/ohi/OHI_GOC/_raw_data/CNGMD/public_policy_resilience/conjunto_de_datos_eval_prog_presup_polit_cngmd2025_csv"
+
+# municipality to OHI region mapping (same file as the education resilience script)
+mun_path <- here::here(
+  "/home/shares/ohi/OHI_GOC/spatial/municipality_to_rgnid/municipality_to_rgnid_update.csv"
+)
+
+# # reference points I wrote from the october 2026 project update
+# refpoints_path <- here::here(
+#   "_resilience",
+#   "public_policy_program_inventory",
+#   "data",
+#   "reference_points_by_component.csv"
+# )
+
+# where I will save the outputs
+out_dir <- here::here(
+  "_resilience",
+  "program_presence",
+  "public_policy_program_inventory",
+  "output"
+)
+# dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# intermediate objects for later assignment and scoring
+int_dir <- here::here(
+  "_resilience",
+  "program_presence",
+  "int"
+)
+# dir.create(int_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r helpers}
+# make state codes always two characters so "2" and "02" match
+pad2 <- function(x) {
+  str_pad(as.character(x), width = 2, pad = "0")
+}
+
+# try utf8 first, then latin1, because older INEGI files vary
+read_csv_flexible <- function(path, ...) {
+  out <- tryCatch(
+    read_csv(path, show_col_types = FALSE, progress = FALSE, ...),
+    error = function(e) NULL
+  )
+  if (!is.null(out)) {
+    return(out)
+  }
+  read_csv(
+    path,
+    locale = locale(encoding = "Latin1"),
+    show_col_types = FALSE,
+    progress = FALSE,
+    ...
+  )
+}
+
+# uppercase, strip accents, squeeze spaces so near duplicates can group
+normalize_text <- function(x) {
+  x %>%
+    as.character() %>%
+    stringi::stri_trans_general("Latin-ASCII") %>%
+    str_squish() %>%
+    str_to_upper()
+}
+```
+
+## 2. Read the OHI municipality mapping
+
+Each row is one Gulf of California municipality with its INEGI state code (`E03`), municipality code (`E04`), and `rgn_id`. I build the 5 digit `cvegeo` so I can join CNGMD rows. I also take the GoC state list from this table, instead of hard coding it.
+
+```{r ohi-municipalities}
+gulf_municipalities <- read_csv(mun_path, show_col_types = FALSE) %>%
+  transmute(
+    cvegeo = sprintf("%02d%03d", as.integer(E03), as.integer(E04)),
+    cve_ent = sprintf("%02d", as.integer(E03)),
+    municipio = str_squish(municipio),
+    estado = str_squish(estado),
+    rgn_id = as.character(rgn_id)
+  )
+
+# GoC state codes and names come from the mapping table
+goc_state_codes <- sort(unique(gulf_municipalities$cve_ent))
+
+goc_state_names <- gulf_municipalities %>%
+  distinct(cve_ent, estado) %>%
+  arrange(cve_ent) %>%
+  deframe()
+```
+
+## 3. Read the component reference points
+
+This is my empty assignment sheet: one row per goal component, with its layer id and the reference point that means a status of 100. I leave the program columns blank so I can fill them later when I decide which programs belong with each component.
+
+<!-- ```{r reference-points} -->
+<!-- # stop early if the reference point file is missing -->
+<!-- stopifnot(file.exists(refpoints_path)) -->
+
+<!-- # read the lookup table -->
+<!-- reference_points <- read_csv(refpoints_path, show_col_types = FALSE) -->
+
+<!-- # add blank columns where i can later paste assigned programs -->
+<!-- reference_points <- reference_points %>% -->
+<!--   mutate( -->
+<!--     assigned_programs = NA_character_, -->
+<!--     assigned_regulations = NA_character_, -->
+<!--     assignment_notes = NA_character_ -->
+<!--   ) %>% -->
+<!--   select( -->
+<!--     layer_id, -->
+<!--     goal_code, -->
+<!--     goal_name, -->
+<!--     component_code, -->
+<!--     component_name, -->
+<!--     reference_point, -->
+<!--     reference_point_source, -->
+<!--     assigned_programs, -->
+<!--     assigned_regulations, -->
+<!--     assignment_notes, -->
+<!--     notes -->
+<!--   ) -->
+
+<!-- # peek at the first rows so i know it loaded -->
+<!-- reference_points %>% -->
+<!--   select(layer_id, component_code, component_name, reference_point) %>% -->
+<!--   head(12) %>% -->
+<!--   kable(caption = "First rows of the component and reference point sheet") -->
+<!-- ``` -->
+
+
+## 4. Read GMAE programs
+
+Each explore topic has yearly unzipped folders. Inside those folders, a program list table holds one row per program. I go topic by topic, then year by year, keep only GoC states from the OHI municipality mapping, and stack everything into one long table so I can see every program name that showed up across years.
+
+GMAE program lists are reported at the state level, so this step still uses state membership from the mapping. CNGMD below is filtered to the actual OHI municipalities.
+
+```{r gmae-topic-catalog}
+# which topics have a program list, and which program id and name column to use
+# gmae_topics_spanish is the part of the folder name that identifies the topic
+gmae_topics <- tribble(
+  ~topic,                                      ~gmae_topics_spanish,               ~program_id,   ~name_col,
+  "biodiversity_and_ecosystems",               "biodiversidad_y_ecosistemas",      "probiodi",    "nom_pro",
+  "environmental_education",                   "educacion_ambiental",              "proeduam",    "nom_pro",
+  "environmental_monitoring",                  "monitoreo_ambiental",              "promonam",    "nom_proy",
+  "climate_change",                            "cambio_climatico",                 "proclima",    "nom_pro",
+  "human_settlements_resilient_cities",        "asentamientos_humanos",            "proasehu",    "nom_pro",
+  "atmosphere",                                "atmosfera",                        "proatmos",    "nom_pro",
+  "energy",                                    "energia",                          "proenerg",    "nom_pro",
+  "municipal_solid_waste",                     "residuos_solidos",                 "proresge",    "nom_pro",
+  "municipal_water_drainage_and_sanitation",   "aguapotable",                      "proaposa",    "nom_pro",
+  "land_use_and_buildings",                    "suelo_y_edificaciones",            "prosuedi",    "nom_pro",
+  "environmental_justice_prosecution",         "procuracion_justicia_ambiental",   "projusam",    "nom_pro"
+)
+
+gmae_topics %>%
+  kable(caption = "GMAE topics we will read")
+```
+
+```{r gmae-find-packages}
+# list every top level folder under the gmae directory
+all_gmae_folders <- tibble(
+  path = list.dirs(gmae_dir, full.names = TRUE, recursive = FALSE),
+  folder = basename(path)
+)
+
+# parse edition year and topic from the folder name
+# macos sometimes leaves a " (1)" copy; We can flag those so we can drop them later
+all_gmae_folders <- all_gmae_folders %>%
+  mutate(
+    folder_clean = str_replace(folder, " \\([0-9]+\\)$", ""),
+    folder_clean = str_replace(folder_clean, "^conjunto_de_datos_", ""),
+    census = str_extract(folder_clean, "(cnge|cngspspe)"),
+    edition = as.integer(str_match(folder_clean, "(cnge|cngspspe)([0-9]{4})_csv$")[, 3]),
+    # the tables describe the year before the census edition
+    year = edition - 1L,
+    folder_topic = str_replace(folder_clean, "_(cnge|cngspspe)[0-9]{4}_csv$", ""),
+    is_duplicate_name = str_detect(folder, " \\([0-9]+\\)$"),
+    data_dir = file.path(path, "conjunto_de_datos")
+  ) %>%
+  # keep only folders that look like a real census package
+  filter(!is.na(edition))
+
+all_gmae_folders %>%
+  count(folder_topic, name = "n_editions") %>%
+  kable(caption = "GMAE packages found on disk")
+```
+
+```{r gmae-read-programs}
+# First, I make one small table per topic and year, then bind them
+gmae_pieces <- list()
+
+for (i in seq_len(nrow(gmae_topics))) {
+  topic <- gmae_topics$topic[[i]]
+  gmae_topics_spanish <- gmae_topics$gmae_topics_spanish[[i]]
+  program_id <- gmae_topics$program_id[[i]]
+  name_col <- gmae_topics$name_col[[i]]
+
+  # keep packages whose folder topic matches this topic
+  pkgs <- all_gmae_folders %>%
+    filter(str_detect(folder_topic, fixed(gmae_topics_spanish))) %>%
+    # if both a clean folder and a " (1)" copy exist, keep the clean one
+    group_by(edition) %>%
+    arrange(is_duplicate_name, folder, .by_group = TRUE) %>%
+    slice(1) %>%
+    ungroup() %>%
+    arrange(edition)
+
+  if (nrow(pkgs) == 0) {
+    next
+  }
+
+  # for each edition, find and read the program list csv
+  for (j in seq_len(nrow(pkgs))) {
+    this_data_dir <- pkgs$data_dir[[j]]
+    this_edition <- pkgs$edition[[j]]
+    this_year <- pkgs$year[[j]]
+    this_census <- pkgs$census[[j]]
+    this_folder_topic <- pkgs$folder_topic[[j]]
+
+    if (!dir.exists(this_data_dir)) {
+      next
+    }
+
+    # the program table starts with the program id, e.g. probiodi_cnge2024.csv
+    hits <- list.files(this_data_dir, pattern = paste0("^", program_id, "_.*\\.csv$"))
+    if (length(hits) == 0) {
+      next
+    }
+
+    raw <- read_csv_flexible(
+      file.path(this_data_dir, hits[[1]]),
+      col_types = cols(.default = "c")
+    )
+
+    # strip a bom if excel or windows left one on the first column name
+    names(raw) <- str_replace(names(raw), "^\ufeff", "")
+
+    # older files use entidad_a for the state; newer ones may also have cve_ent
+    if (!"cve_ent" %in% names(raw)) {
+      raw$cve_ent <- NA_character_
+    }
+    if (!"entidad_a" %in% names(raw)) {
+      raw$entidad_a <- NA_character_
+    }
+
+    # skip this file if the name column is missing
+    if (!name_col %in% names(raw)) {
+      next
+    }
+
+    piece <- raw %>%
+      mutate(
+        source = "GMAE",
+        topic = topic,
+        folder_topic = this_folder_topic,
+        program_id = program_id,
+        year = this_year,
+        edition = this_edition,
+        census = this_census,
+        source_file = hits[[1]],
+        # prefer cve_ent when present, otherwise use entidad_a
+        cve_ent = pad2(coalesce(na_if(cve_ent, ""), na_if(entidad_a, ""))),
+        estado = unname(goc_state_names[cve_ent]),
+        program_name = .data[[name_col]],
+        program_name_norm = normalize_text(program_name)
+      ) %>%
+      # keep GoC states from the OHI mapping only, and drop blank names
+      filter(
+        cve_ent %in% goc_state_codes,
+        !is.na(program_name),
+        program_name_norm != ""
+      ) %>%
+      select(
+        source, topic, folder_topic, program_id,
+        year, edition, census,
+        cve_ent, estado,
+        program_name, program_name_norm,
+        source_file
+      )
+
+    gmae_pieces[[length(gmae_pieces) + 1]] <- piece
+  }
+}
+```
+
+```{r gmae-stack}
+# stack every topic and year into one long table
+gmae_programs_long <- bind_rows(gmae_pieces)
+
+gmae_programs_long %>%
+  count(topic, year) %>%
+  pivot_wider(names_from = year, values_from = n, values_fill = 0) %>%
+  kable(caption = "GMAE program rows by topic and year (GoC states from OHI mapping)")
+```
+
+```{r gmae-unique}
+# one row per topic and cleaned program name
+gmae_programs_unique <- gmae_programs_long %>%
+  group_by(topic, program_name_norm) %>%
+  summarise(
+    program_name = first(program_name),
+    n_rows = n(),
+    n_states = n_distinct(cve_ent),
+    years = paste(sort(unique(year)), collapse = ","),
+    year_min = min(year),
+    year_max = max(year),
+    example_states = paste(head(sort(unique(estado)), 6), collapse = " | "),
+    .groups = "drop"
+  ) %>%
+  # blank columns for me to fill when I assign programs to components
+  mutate(
+    goal_component_code = NA_character_,
+    goal_component_notes = NA_character_,
+    include_in_resilience = NA_character_
+  ) %>%
+  arrange(topic, program_name_norm)
+
+gmae_programs_unique %>%
+  count(topic, name = "n_unique_programs") %>%
+  kable(caption = "Unique GMAE program names by topic")
+```
+
+## 5. Read CNGMD programs
+
+The CNGMD 2025 package reports municipal budget programs and public policies that were evaluated during 2024. The names live in table m2s1p31. I keep only municipalities that appear in the OHI Gulf mapping, so inland municipalities in the same states do not enter the list.
+
+```{r cngmd-read}
+cngmd_file <- file.path(
+  cngmd_dir,
+  "conjunto_de_datos",
+  "m2s1p31_cngmd2025.csv"
+)
+
+cngmd_raw <- read_csv_flexible(
+  cngmd_file,
+  col_types = cols(.default = "c")
+)
+
+# strip a BOM if present
+names(cngmd_raw) <- str_replace(names(cngmd_raw), "^\ufeff", "")
+
+cngmd_programs_long <- cngmd_raw %>%
+  mutate(
+    source = "CNGMD",
+    # this census edition describes evaluations done in 2024
+    year = 2024L,
+    # pad cvegeo to 5 digits so it matches the OHI mapping
+    cvegeo = str_pad(as.character(cvegeo), width = 5, pad = "0"),
+    cve_ent = pad2(cve_ent),
+    cve_mun = str_pad(as.character(cve_mun), width = 3, pad = "0"),
+    program_name = nombre1,
+    program_name_norm = normalize_text(program_name),
+    evaluator_name = nombre2
+  ) %>%
+  # keep only OHI Gulf municipalities
+  inner_join(
+    gulf_municipalities %>% select(cvegeo, estado, rgn_id),
+    by = "cvegeo"
+  ) %>%
+  filter(
+    !is.na(program_name),
+    program_name_norm != "",
+    # drop placeholder answers that are not real program names
+    !program_name_norm %in% c("NO APLICA", "NO IDENTIFICADO", "NA", "NSS", "ND")
+  ) %>%
+  select(
+    source, year,
+    cvegeo, cve_ent, cve_mun, estado, rgn_id,
+    program_name, program_name_norm,
+    evaluator_name
+  )
+
+# one row per cleaned program name
+cngmd_programs_unique <- cngmd_programs_long %>%
+  group_by(program_name_norm) %>%
+  summarise(
+    program_name = first(program_name),
+    n_rows = n(),
+    n_municipalities = n_distinct(cvegeo),
+    n_states = n_distinct(cve_ent),
+    n_regions = n_distinct(rgn_id),
+    states = paste(head(sort(unique(estado)), 8), collapse = " | "),
+    years = paste(sort(unique(year)), collapse = ","),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    goal_component_code = NA_character_,
+    goal_component_notes = NA_character_,
+    include_in_resilience = NA_character_
+  ) %>%
+  arrange(program_name_norm)
+
+tibble(
+  n_rows = nrow(cngmd_programs_long),
+  n_unique_programs = nrow(cngmd_programs_unique),
+  n_ohi_municipalities = n_distinct(cngmd_programs_long$cvegeo)
+) %>%
+  kable(caption = "CNGMD program counts for OHI Gulf municipalities")
+```
+
+## 6. Build the master unique list
+
+This is the list I will fill in. For each program I put a component code in `goal_component_code` (for example `cw_pathogens` or `bd_mangroves`). I use the component sheet as my codebook so every assignment stays tied to a reference point.
+
+```{r master-list}
+# put GMAE and CNGMD unique names into the same column layout
+gmae_for_master <- gmae_programs_unique %>%
+  transmute(
+    source = "GMAE",
+    source_detail = topic,
+    program_name,
+    program_name_norm,
+    n_rows,
+    years,
+    goal_component_code,
+    goal_component_notes,
+    include_in_resilience
+  )
+
+cngmd_for_master <- cngmd_programs_unique %>%
+  transmute(
+    source = "CNGMD",
+    source_detail = "municipal evaluated program or policy",
+    program_name,
+    program_name_norm,
+    n_rows,
+    years,
+    goal_component_code,
+    goal_component_notes,
+    include_in_resilience
+  )
+
+master_unique <- bind_rows(gmae_for_master, cngmd_for_master) %>%
+  arrange(source, source_detail, program_name_norm)
+```
+
+```{r master-list-counts}
+master_unique %>%
+  count(source, name = "n_unique") %>%
+  kable(caption = "How many unique programs came from each source")
+```
+
+```{r master-list-peek}
+master_unique %>%
+  head(15) %>%
+  kable(caption = "First rows of the master list (goal_component_code is still empty)")
+```
+
+## 7. Write the outputs
+
+The file I open next:
+
+1. `master_programs_unique_for_assignment.xlsx`: all unique program names, ready for me to assign.
+
+I also save `master_unique` to `int_dir` under `program_presence` so later scripts can read the object directly.
+
+```{r write-outputs}
+# save the master_unique object for later assignment and scoring
+saveRDS(master_unique, file.path(int_dir, "master_unique.rds"))
+write_csv(master_unique, file.path(int_dir, "master_unique.csv"))
+
+# write the master unique list as csv
+master_csv <- file.path(out_dir, "master_programs_unique_for_assignment.csv")
+write_csv(master_unique, master_csv)
+
+# write a workbook with the master list plus the helper sheets
+wb_master <- createWorkbook()
+addWorksheet(wb_master, "master_unique_programs")
+writeData(wb_master, "master_unique_programs", master_unique)
+addWorksheet(wb_master, "gmae_unique")
+writeData(wb_master, "gmae_unique", gmae_programs_unique)
+addWorksheet(wb_master, "cngmd_unique")
+writeData(wb_master, "cngmd_unique", cngmd_programs_unique)
+master_xlsx <- file.path(out_dir, "master_programs_unique_for_assignment.xlsx")
+saveWorkbook(wb_master, master_xlsx, overwrite = TRUE)
+
+# keep the long tables too, for later presence by year scoring
+write_csv(gmae_programs_long, file.path(out_dir, "gmae_programs_long.csv"))
+write_csv(cngmd_programs_long, file.path(out_dir, "cngmd_programs_long.csv"))
+
+# show what was written
+tibble(
+  file = c(
+    file.path(int_dir, "master_unique.rds"),
+    file.path(int_dir, "master_unique.csv"),
+    "master_programs_unique_for_assignment.csv",
+    "master_programs_unique_for_assignment.xlsx",
+    "gmae_programs_long.csv",
+    "cngmd_programs_long.csv"
+  ),
+  exists = c(
+    file.exists(file.path(int_dir, "master_unique.rds")),
+    file.exists(file.path(int_dir, "master_unique.csv")),
+    file.exists(file.path(out_dir, "master_programs_unique_for_assignment.csv")),
+    file.exists(file.path(out_dir, "master_programs_unique_for_assignment.xlsx")),
+    file.exists(file.path(out_dir, "gmae_programs_long.csv")),
+    file.exists(file.path(out_dir, "cngmd_programs_long.csv"))
+  )
+) %>%
+  kable(caption = "Files written to int_dir and the output folder")
+```
+
+## What to do next
+
+1. Open `master_programs_unique_for_assignment.xlsx`.
+2. For each program, fill `goal_component_code` with a code from the component sheet.
+3. Optionally mark `include_in_resilience` as Y or N.
+4. After that, I can turn those assignments into a score between 0 and 1.
