@@ -27,23 +27,24 @@ The updated framework says CCE is the average of:
 2. Citizen participation space availability (the civic component)
 3. Social infrastructure (for now, non natural cultural places employees)
 
-So first I build the social score, then I average education, civic, and social into CCE for 2020 to 2024.
+So first I build the social score, then I extend the three components back to 2018, and then I average education, civic, and social into CCE for 2018 to 2024.
 
 ## How I calculate it
 
 1. I read the beach adoption status from Ama tu Playa / Adopta una Playa, and the non natural cultural places employee status (75th quantile, capped at 100). Beach stays in the script for later, but I do not put it into social yet.
 2. For now, social status is cultural places alone. Averaging in beach adoption would score most years as zero even though the national campaign was not in place yet, which would unfairly pull social down. Once beach adoption has a real multi year series, we can average it back in with cultural places.
 3. I read the educational status and the civic participation status that I already saved in the education and civic scripts.
-4. Civic is observed in 2020, 2022, and 2024. I linearly interpolate the years in between (2021 and 2023) within each region, and I keep civic only for 2020 to 2024. I do not extrapolate before the first or after the last observed year for that region.
-5. CCE status is the simple average of education, civic, and social for each region and year, clipped to 2020 to 2024. When a component is missing for a year, I average the ones that exist.
+4. Civic is observed in 2020, 2022, and 2024. I linearly interpolate the years in between (2021 and 2023) within each region, without extrapolating past each region's first and last observed year.
+5. Before averaging into CCE, I extend the three components back to 2018. For education and social, I keep the observed 2019 values and carry 2019 back to 2018. For civic, I carry each region's 2020 value back to 2019 and 2018.
+6. CCE status is the simple average of education, civic, and social for each region and year, clipped to 2018 to 2024. When a component is missing for a year, I average the ones that exist.
 
 ## Things to keep in mind
 
 1. Beach adoption is scored as 0 for 2019 through 2024 because the national campaign starts with the 2025 to 2030 strategy. That is why I leave it out of social for now. It would not make sense to treat "program not started yet" as a real zero for coastal social infrastructure.
 2. Cultural places use employees per coastal population scaled to the 75th quantile across regions and years. That is the social layer used in CCE for now.
 3. Region 2 beach adoption stays `NA` with the reason `no beaches in program inventory`. I do not invent a 0 or a 100 there.
-4. Region 1 has no civic score in 2020 (San Felipe baseline starts later), so after interpolation Region 1 civic still starts in 2022, with 2023 filled between 2022 and 2024.
-5. Education also has 2019, and cultural places run through 2026, but the final CCE series is clipped to 2020 to 2024 so the three components line up.
+4. Region 1 has no civic score in 2020 (San Felipe baseline starts later), so after interpolation Region 1 civic still starts in 2022, with 2023 filled between 2022 and 2024. Because its 2020 value is missing, carrying 2020 back leaves Region 1 civic as `NA` in 2018 through 2021, and its CCE in those years is the average of education and social only.
+5. Cultural places run through 2026, while the final CCE series is clipped to 2018 to 2024 so it stops where education and civic end.
 
 ```{r setup}
 library(tidyverse)
@@ -259,7 +260,7 @@ list.files(social_out_dir, pattern = "cce_social_status")
 
 These are already on the 0 to 100 scale from the education and civic scripts. I only rename them so the three components sit side by side.
 
-Civic is observed in 2020, 2022, and 2024. I expand each region to 2020 through 2024 and linearly interpolate the missing years in between. I do not fill years outside each region's first and last observed civic year.
+Civic is observed in 2020, 2022, and 2024. I expand each region to 2020 through 2024 and linearly interpolate the missing years in between. I do not fill years outside each region's first and last observed civic year here (I extend the 2020 value back to 2018 and 2019 in the next section).
 
 ```{r read_education_civic}
 education <- read_csv(edu_path, show_col_types = FALSE) %>%
@@ -311,24 +312,108 @@ civic %>%
   arrange(rgn_id, year)
 ```
 
-## 3. CCE status: average of the three components (2020 to 2024)
+## 3. Extend component scores back to 2018
 
-Now I join education, civic, and social, take a simple average, and clip the CCE series to 2020 to 2024 so the three components line up. Later we can change the weights if one component should matter more.
+Before I compute the CCE score, I will extend each component back to 2018 so the combined series covers 2018 to 2024.
 
-```{r cce_status}
-cce_years <- 2020:2024
+1. **Social:** keep the observed 2019 through 2024 values, and carry each region's 2019 value back to 2018. Beach adoption (`ama_status`) stays `NA` in 2018 because it is only kept for reference and starts in 2019.
+2. **Education:** keep the observed 2019 through 2024 values, and carry each region's 2019 value back to 2018.
+3. **Civic:** carry each region's 2020 value back to 2019 and 2018. Region 1 has no 2020 civic score, so it stays `NA` in 2018 through 2021.
 
-cce_status <- tidyr::crossing(
+I keep these in separate extended tables (`social_ext`, `education_ext`, and `civic_ext`) so the original saved social output above stays untouched and it is easy to change or skip this step later.
+
+```{r extend_to_2018}
+# social: use normal 2019 values and extend 2019 back to 2018
+social_2019_ref <- social_status %>%
+  filter(year == 2019) %>%
+  select(
+    rgn_id,
+    status_social_2019 = status_social,
+    cult_status_2019 = cult_status
+  )
+
+social_ext <- tidyr::crossing(
   rgn_id = paste0("Region_", 1:9),
-  year = cce_years
+  year = 2018:2024
 ) %>%
-  left_join(education, by = c("rgn_id", "year")) %>%
-  left_join(civic, by = c("rgn_id", "year")) %>%
   left_join(
     social_status %>%
       select(rgn_id, year, status_social, ama_status, cult_status, reason),
     by = c("rgn_id", "year")
   ) %>%
+  left_join(social_2019_ref, by = "rgn_id") %>%
+  mutate(
+    status_social = if_else(year == 2018, status_social_2019, status_social),
+    cult_status = if_else(year == 2018, cult_status_2019, cult_status)
+  ) %>%
+  select(rgn_id, year, status_social, ama_status, cult_status, reason)
+
+# education: keep observed 2019 values and extend 2019 back to 2018
+education_2019_ref <- education %>%
+  filter(year == 2019) %>%
+  select(rgn_id, status_education_2019 = status_education)
+
+education_ext <- tidyr::crossing(
+  rgn_id = paste0("Region_", 1:9),
+  year = 2018:2024
+) %>%
+  left_join(education, by = c("rgn_id", "year")) %>%
+  left_join(education_2019_ref, by = "rgn_id") %>%
+  mutate(
+    status_education = if_else(
+      year == 2018,
+      status_education_2019,
+      status_education
+    )
+  ) %>%
+  select(rgn_id, year, status_education)
+
+# civic: extend each region's 2020 value back to 2019 and 2018
+# Region 1 is NA in 2020, so it stays NA in 2018 through 2021
+civic_2020_ref <- civic %>%
+  filter(year == 2020) %>%
+  select(rgn_id, status_civic_2020 = status_civic)
+
+civic_ext <- tidyr::crossing(
+  rgn_id = paste0("Region_", 1:9),
+  year = 2018:2024
+) %>%
+  left_join(civic, by = c("rgn_id", "year")) %>%
+  left_join(civic_2020_ref, by = "rgn_id") %>%
+  mutate(
+    status_civic = if_else(
+      year %in% c(2018, 2019),
+      status_civic_2020,
+      status_civic
+    )
+  ) %>%
+  select(rgn_id, year, status_civic)
+
+# quick check on the early years
+education_ext %>%
+  left_join(civic_ext, by = c("rgn_id", "year")) %>%
+  left_join(
+    social_ext %>% select(rgn_id, year, status_social),
+    by = c("rgn_id", "year")
+  ) %>%
+  filter(year %in% 2018:2022, rgn_id %in% c("Region_1", "Region_2", "Region_3")) %>%
+  arrange(rgn_id, year)
+```
+
+## 4. CCE status: average of the three components (2018 to 2024)
+
+Next, I'll join the extended education, civic, and social tables, take a simple average, and clip the CCE series to 2018 to 2024. Later we can change the weights if one component should matter more.
+
+```{r cce_status}
+cce_years <- 2018:2024
+
+cce_status <- tidyr::crossing(
+  rgn_id = paste0("Region_", 1:9),
+  year = cce_years
+) %>%
+  left_join(education_ext, by = c("rgn_id", "year")) %>%
+  left_join(civic_ext, by = c("rgn_id", "year")) %>%
+  left_join(social_ext, by = c("rgn_id", "year")) %>%
   mutate(
     status_cce = rowMeans(
       cbind(status_education, status_civic, status_social),
@@ -391,7 +476,7 @@ write_csv(
 list.files(output_dir, pattern = "cce_current_status")
 ```
 
-## 4. Plots
+## 5. Plots
 
 I love making line plots with plotly so I can hover over the points. The black line is the mean of the nine regions, which I call INDEX.
 
@@ -458,7 +543,7 @@ p_social
 
 ### Education, civic, and CCE
 
-This is the CCE current status for the updated framework: social from cultural places for now, then CCE as the average of education, civic, and social for 2020 to 2024!!
+This is the CCE current status for the updated framework: social from cultural places for now, extended back to 2018, then CCE as the average of education, civic, and social for 2018 to 2024!!
 
 ```{r plot_components_and_cce}
 p_education <- plot_status_series(
